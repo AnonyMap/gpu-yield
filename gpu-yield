@@ -1294,8 +1294,10 @@ class PullHelper:
         serve = [str(OLLAMA_BIN), "serve"]
         # The watcher's is bound to the watcher's service, like the real Ollama: a scope is
         # outside the service's processes, so it wouldn't be stopped with them otherwise.
+        # Only when systemd runs the watcher (INVOCATION_ID): binding would also start the
+        # service, a second watcher, for one run by hand.
         bound = ["-p", f"BindsTo={WATCHER_UNIT}", "-p", f"After={WATCHER_UNIT}"] \
-            if self.owner == "w" else []
+            if self.owner == "w" and os.environ.get("INVOCATION_ID") else []
         scoped = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                   f"--unit=gpu-yield-download-{self.owner}-{port}", "-p", f"MemoryMax={self.MEMORY_MAX}",
                   "-p", "MemorySwapMax=0", *bound, "--", *serve]
