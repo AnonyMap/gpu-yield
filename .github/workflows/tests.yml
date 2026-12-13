@@ -23,6 +23,14 @@ jobs:
         run: python3 tests/run_tests.py
 
   pi-extension:
+    # The tested pi version must pass. pi releases about weekly, so the newest one runs too,
+    # as an early warning that doesn't fail the build.
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["1.10.0", "latest"]
+    continue-on-error: ${{ matrix.pi == 'latest' }}
+    name: pi-extension (pi ${{ matrix.pi }})
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -33,7 +41,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install pi and TypeScript
-        run: npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.10.0 typescript@5 @types/node@22
+        run: npm install --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@${{ matrix.pi }}" typescript@5 @types/node@22
       - name: Type-check the extension
         run: |
           ln -s "$RUNNER_TEMP/pi/node_modules" node_modules

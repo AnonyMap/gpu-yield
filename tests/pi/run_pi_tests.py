@@ -380,6 +380,8 @@ def test_carries_on_after_game(fake):
     users = [e for e in events if e.get("type") == "message_end" and e["message"].get("role") == "user"]
     assert any("(gpu-yield)" in json.dumps(u["message"].get("content")) for u in users), users
     assert any("carries on" in n for n in notices(events)), notices(events)
+    # stopped at the stand-in's first 503, not after pi's ~14 s of retries
+    assert len(fake.chats()) == 2, len(fake.chats())
 
 
 def test_stop_waiting(fake):

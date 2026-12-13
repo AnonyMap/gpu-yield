@@ -9,7 +9,7 @@ pi can talk to Ollama as a plain OpenAI-compatible provider, and a simple reques
 1. **Thinking.** gpu-yield's fixed model name `gpu-yield` points at whichever model is loaded. When pi is told the model can think, it sends a reasoning level, and Ollama refuses the whole request if the loaded model can't think. When pi is told it can't, a model that does think can't be controlled, not even switched off. The extension asks Ollama what the loaded model can do (thinking, images, tools) and keeps pi's entry in step when you switch models.
 2. **Context length.** pi has to know how much conversation fits, or its automatic compaction comes too late and Ollama silently drops the start of the conversation. The extension reads gpu-yield's `context_length` from the status page, so you don't set it by hand.
 3. **Output limit.** pi sends its limit as `max_completion_tokens`, which Ollama ignores. The extension uses `max_tokens`.
-4. **Games.** While a game runs, gpu-yield answers with "busy, try again in 2 minutes", but pi gives up after about 14 seconds of retries. The extension waits for the AI instead: before a request (through the game, the cooldown and the model loading, with a "Stop waiting" choice, and waking a sleeping PC), and after a game interrupts a task partway, when it carries on with the task once the AI is back.
+4. **Games.** While a game runs, gpu-yield answers with "busy, try again in 2 minutes", but pi gives up after about 14 seconds of retries. The extension waits for the AI instead: before a request (through the game, the cooldown and the model loading, with a "Stop waiting" choice, and waking a sleeping PC), and after a game interrupts a task partway, when it stops the request at gpu-yield's first "busy" (rather than after pi's retries) and carries on with the task once the AI is back.
 
 pi's built-in llama.cpp support doesn't fit here: it manages its own `llama serve` server and would fight gpu-yield over the GPU.
 
@@ -59,7 +59,7 @@ What the extension last saw of each PC (model, context, abilities, network addre
 
 ## Using it
 
-The footer shows the PC behind the current model: ready (with its model and context), or why not.
+The footer shows the PC behind the current model: ready (with its model and context), or why not. It's checked again every minute while pi is idle, so a game starting or ending shows up without sending anything.
 
 `/gpu-yield` commands, each optionally followed by a PC's name (default: the current model's PC):
 
@@ -70,7 +70,7 @@ The footer shows the PC behind the current model: ready (with its model and cont
 - `refresh` – read the model details again
 - `cancel` – don't carry on an interrupted task
 
-When a game interrupts a task, the footer says the task carries on when the AI is back, and you can keep using pi meanwhile. Sending anything else, switching model, moving elsewhere in the session or `/gpu-yield cancel` cancels the carry-on. It doesn't wake a PC that went to sleep mid-task (that was likely on purpose), and it stops carrying on after three tries in a row that fail.
+When a game interrupts a task, the request stops at once (shown as aborted in pi), the footer says the task carries on when the AI is back, and you can keep using pi meanwhile. Sending anything else, switching model, moving elsewhere in the session or `/gpu-yield cancel` cancels the carry-on. It doesn't wake a PC that went to sleep mid-task (that was likely on purpose), and it stops carrying on after three tries in a row that fail.
 
 While a request waits for the AI to come back, the "Stop waiting" dialog (or Escape) is the way to cancel it. RPC clients get it as a `select` request to answer.
 

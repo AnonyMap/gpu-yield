@@ -339,6 +339,8 @@ export default function (pi: ExtensionAPI) {
 	let resumeWatch: AbortController | undefined; // a pending carry-on after a game
 	let resumes = 0; // carry-ons since the last reply that worked
 	let skipResume = false; // this run already waited and gave up: don't wait again after
+	let standinHit: HostConfig | undefined; // this run was stopped at gpu-yield's stand-in
+	let footerTimer: ReturnType<typeof setInterval> | undefined;
 	let warnedNoTools = "";
 	// pi's ctx (and pi itself) go stale when the session ends, is replaced or reloaded, and
 	// touching them then throws. Work that outlives an event handler checks this first.
@@ -492,12 +494,20 @@ export default function (pi: ExtensionAPI) {
 	async function waitForAI(
 		h: HostConfig,
 		ctx: ExtensionContext,
-		opts: { signal?: AbortSignal; dialog: boolean; wake: boolean; patient?: boolean; note?: string },
+		opts: {
+			signal?: AbortSignal;
+			dialog: boolean;
+			wake: boolean;
+			patient?: boolean;
+			note?: string;
+			/** gpu-yield's stand-in already answered: it was away, so ready now is "back". */
+			away?: boolean;
+		},
 	): Promise<WaitResult> {
 		const deadline = Date.now() + cfg.waitMinutes * 60_000;
 		let woke = false;
 		let wakeIp: string | undefined; // for a PC never reached: its address, looked up once
-		let told = "";
+		let told = opts.away ? "away" : "";
 		const stop = new AbortController();
 		let userStopped = false;
 		const onAbort = () => stop.abort();
@@ -519,7 +529,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			while (!stop.signal.aborted && alive) {
 				// The first check can be the one just made (before_agent_start, input).
-				const st = await refresh(h, first ? 2000 : 0);
+				const st = await refresh(h, first && !opts.away ? 2000 : 0);
 				first = false;
 				if (!alive || stop.signal.aborted) break;
 				showStatus(ctx, h, st, opts.note);
@@ -528,7 +538,9 @@ export default function (pi: ExtensionAPI) {
 					return told ? "back" : "ready";
 				}
 				if (st?.state === "paused") {
-					say(ctx, `${describe(h, st)}. Waiting won't help until it's resumed.`, "warning");
+					// gpu-yield's own pause (a model that didn't fit, say) gives its reason.
+					const why = st.notice && !st.aiPortOnly ? ` ${st.notice}` : "";
+					say(ctx, `${describe(h, st)}. Waiting won't help until it's resumed.${why}`, "warning");
 					return "no";
 				}
 				let why = st ? describe(h, st).replace(/^[^:]+: not available: /, "") : "";
@@ -610,6 +622,33 @@ export default function (pi: ExtensionAPI) {
 			const h = hostFor(ctx);
 			if (h) showStatus(ctx, h, all.find(([x]) => x === h)?.[1]);
 		});
+		// Keep the footer current while idle (a game starting or ending on the PC), in the
+		// terminal and RPC clients only. Never wakes anything; a sleeping PC just times out.
+		if (ctx.hasUI && !footerTimer)
+			footerTimer = setInterval(
+				() =>
+					background(async () => {
+						const h = alive ? hostFor(ctx) : undefined;
+						if (!h || resumeWatch || !ctx.isIdle()) return;
+						const st = await refresh(h, 2000);
+						if (alive && hostFor(ctx) === h) showStatus(ctx, h, st);
+					}),
+				60_000,
+			);
+	});
+
+	// A game started (or the AI was paused) during a run: gpu-yield's stand-in answers 503
+	// with Retry-After, which pi would retry for ~14 s and then fail. Stop the run at once
+	// instead; agent_settled then waits for the AI and carries on with the task.
+	pi.on("after_provider_response", async (event, ctx) => {
+		const h = hostFor(ctx);
+		if (!h || event.status !== 503 || !event.headers?.["retry-after"]) return;
+		lastCheck.delete(h.name); // what was known is out of date
+		// Not when nothing would carry on, or the run already waited and gave up: then pi's
+		// error, with gpu-yield's own message saying why, is the answer.
+		if (!cfg.autoResume || skipResume || standinHit || ctx.mode === "print" || ctx.mode === "json") return;
+		standinHit = h;
+		ctx.abort();
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
@@ -670,23 +709,29 @@ export default function (pi: ExtensionAPI) {
 	// background, then carry on with the task.
 	pi.on("agent_settled", async (event, ctx) => {
 		const skip = skipResume;
+		const hit = standinHit;
 		skipResume = false;
+		standinHit = undefined;
 		const h = hostFor(ctx);
 		// One-shot runs (pi -p, --mode json) end here anyway; nothing would carry on.
-		if (!h || skip || event.aborted || !cfg.autoResume || ctx.mode === "print" || ctx.mode === "json") return;
-		const last = ctx.sessionManager
-			.getBranch()
-			.map((e: any) => e?.message)
-			.filter((m: any) => m?.role === "assistant")
-			.at(-1);
-		if (last?.stopReason !== "error") {
-			resumes = 0;
-			return;
+		if (!h || skip || !cfg.autoResume || ctx.mode === "print" || ctx.mode === "json") return;
+		// Stopped by us at the stand-in: an interruption. Stopped by the user: not.
+		if (event.aborted && hit !== h) return;
+		if (!event.aborted) {
+			const last = ctx.sessionManager
+				.getBranch()
+				.map((e: any) => e?.message)
+				.filter((m: any) => m?.role === "assistant")
+				.at(-1);
+			if (last?.stopReason !== "error") {
+				resumes = 0;
+				return;
+			}
+			const err = String(last?.errorMessage ?? "");
+			// gpu-yield's stand-in says "gpu_busy"; the PC going away mid-reply shows as a
+			// connection failure.
+			if (!/gpu_busy|\b503\b|connection error|ECONNREFUSED|ECONNRESET|fetch failed|ETIMEDOUT|EHOSTUNREACH|terminated/i.test(err)) return;
 		}
-		const err = String(last?.errorMessage ?? "");
-		// gpu-yield's stand-in says "gpu_busy"; the PC going away mid-reply shows as a
-		// connection failure.
-		if (!/gpu_busy|\b503\b|connection error|ECONNREFUSED|ECONNRESET|fetch failed|ETIMEDOUT|EHOSTUNREACH|terminated/i.test(err)) return;
 		if (resumes >= MAX_RESUMES) {
 			say(ctx, `${h.name} keeps failing; not carrying on by itself again. Check /gpu-yield status, then ask again.`, "warning");
 			return;
@@ -705,6 +750,7 @@ export default function (pi: ExtensionAPI) {
 				wake: false,
 				patient: true,
 				note: " · the task carries on when it's back",
+				away: hit === h,
 			});
 			if (!alive) return;
 			if (watch.signal.aborted) {
@@ -734,6 +780,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		alive = false;
 		resumeWatch?.abort();
+		if (footerTimer) clearInterval(footerTimer);
+		footerTimer = undefined;
 	});
 
 	const ACTIONS = ["status", "wake", "resume", "restart", "refresh", "cancel"];

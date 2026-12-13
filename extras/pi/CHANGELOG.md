@@ -1,5 +1,10 @@
 # gpu-yield for pi: changelog
 
+## 1.1.0 (2026-12-13)
+- A game starting mid-task stops the request at gpu-yield's first "busy" answer, instead of after pi's three retries (about 14 seconds and three wasted requests); the task carries on when the AI is back, as before. One-shot runs (`pi -p`) still show gpu-yield's message.
+- The footer is checked again every minute while pi is idle, so it follows games starting and ending.
+- When gpu-yield paused the AI itself (a model that didn't fit, say), the warning gives gpu-yield's reason.
+
 ## 1.0.0 (2026-12-12)
 First version.
 
