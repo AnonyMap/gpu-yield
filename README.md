@@ -58,6 +58,7 @@ Run it as your normal user; it asks for `sudo` only for the firewall and Wake-on
   - It recovers from Ollama crashes and hangs.
   - It restarts the AI after sleep.
 - **Wake-on-LAN:** `gpu-yield wake` from another computer wakes the PC and waits until the AI answers.
+- **An extension for the [pi coding agent](https://github.com/earendil-works/pi)** that waits through games instead of failing, carries on interrupted tasks and keeps pi's model details in step (see [Connecting apps](#connecting-apps)).
 - **Safe updates:** `gpu-yield update` checks the new version before using it, and `rollback` undoes it. Automatic updates are optional and never interrupt a game or a conversation.
 - **Support for the AMD BC-250** and other chips where the GPU shares system memory.
 
@@ -131,6 +132,16 @@ model:
   context_length: 65536
   ollama_num_ctx: 65536
 ```
+
+**Example: [pi](https://github.com/earendil-works/pi).** Use the extension in this repository rather than setting gpu-yield up as a plain provider: pi needs Ollama's output limit, and the model's context and thinking ability as they change, and it gives up on a game within seconds. The extension handles all of that, waits for the AI through a game, and carries on a task a game interrupted. On the computer that runs pi:
+
+```bash
+pi install git:github.com/AnonyMap/gpu-yield
+echo '{"hosts": [{"name": "gaming-pc", "host": "<gaming-pc>"}]}' > ~/.pi/agent/gpu-yield.json
+pi --model gpu-yield-gaming-pc/gpu-yield
+```
+
+Details are in [extras/pi](extras/pi/README.md).
 
 ## Status page and controls
 
@@ -310,4 +321,4 @@ The tests run on GitHub for every change, against simulated games, a simulated O
 python3 tests/run_tests.py
 ```
 
-They use a throwaway home folder and don't touch a real install. Things that can't be simulated, like Wake-on-LAN and real games, have been checked on the hardware listed under [Concerns and limits](#concerns-and-limits). On new hardware, run `gpu-yield doctor`, then start a game and check `gpu-yield status`.
+They use a throwaway home folder and don't touch a real install. The pi extension has its own tests, which run the real pi; see [extras/pi](extras/pi/README.md#tests). Things that can't be simulated, like Wake-on-LAN and real games, have been checked on the hardware listed under [Concerns and limits](#concerns-and-limits). On new hardware, run `gpu-yield doctor`, then start a game and check `gpu-yield status`.

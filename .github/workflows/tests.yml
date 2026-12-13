@@ -21,3 +21,23 @@ jobs:
         run: python3 gpu-yield --version
       - name: Run tests
         run: python3 tests/run_tests.py
+
+  pi-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Install pi and TypeScript
+        run: npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.10.0 typescript@5 @types/node@22
+      - name: Type-check the extension
+        run: |
+          ln -s "$RUNNER_TEMP/pi/node_modules" node_modules
+          "$RUNNER_TEMP/pi/node_modules/.bin/tsc" --noEmit --strict --target ES2022 --module NodeNext \
+            --moduleResolution NodeNext --skipLibCheck --types node extras/pi/gpu-yield.ts
+      - name: Run the extension against the real pi
+        run: PI_BIN="$RUNNER_TEMP/pi/node_modules/.bin/pi" python3 tests/pi/run_pi_tests.py

@@ -1,0 +1,16 @@
+{
+  "name": "gpu-yield-pi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "pi extension for gpu-yield: use a gaming PC's Ollama as a model provider, waiting through games. gpu-yield itself is the Python script beside this file; see README.md.",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "repository": { "type": "git", "url": "https://github.com/AnonyMap/gpu-yield" },
+  "pi": {
+    "extensions": ["./extras/pi/gpu-yield.ts"],
+    "changelogPath": "./extras/pi/CHANGELOG.md"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
