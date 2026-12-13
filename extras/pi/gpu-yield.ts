@@ -185,14 +185,18 @@ async function probeAI(h: HostConfig): Promise<Status | undefined> {
 	try {
 		const r = await getJson(urlFor(h.host, h.port, "/api/version"), 3000);
 		if (r.ok) return { state: "ai", ai_available: true, aiPortOnly: true };
-		if (r.status === 503)
+		if (r.status === 503) {
+			const retry = Number(r.headers.get("retry-after")) || 30;
 			return {
-				state: "busy",
+				// The stand-in asks for 10 minutes when the AI is paused (or held off), which
+				// waiting won't fix; games and their cooldown ask for less.
+				state: retry >= 600 ? "paused" : "busy",
 				ai_available: false,
-				retry_after: Number(r.headers.get("retry-after")) || 30,
+				retry_after: retry,
 				notice: typeof r.body?.error === "string" ? r.body.error : undefined,
 				aiPortOnly: true,
 			};
+		}
 		return undefined;
 	} catch {
 		return undefined;
@@ -222,7 +226,9 @@ function describe(h: HostConfig, st: Status | undefined): string {
 			: st.state === "cooldown"
 				? "a game just closed; the AI comes back shortly"
 				: st.state === "paused"
-					? "paused (gpu-yield resume, or /gpu-yield resume)"
+					? st.aiPortOnly && st.notice
+						? st.notice
+						: "paused (gpu-yield resume, or /gpu-yield resume)"
 					: st.aiPortOnly
 						? st.notice || "busy"
 						: st.model_status || "starting";
@@ -284,6 +290,25 @@ function sendMagicPacket(mac: string, ip: string, broadcast: string): Promise<vo
 					});
 		});
 	});
+}
+
+/** `work`'s result, or undefined after `ms` (without keeping pi running until then). */
+async function within<T>(ms: number, work: Promise<T>): Promise<T | undefined> {
+	let timer: any;
+	const timeout = new Promise<undefined>((resolve) => {
+		timer = setTimeout(resolve, ms);
+	});
+	try {
+		return await Promise.race([work, timeout]);
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function lookupQuick(host: string): Promise<string | undefined> {
+	return within(2000, lookup(host, { family: 4 }).then((r) => r.address));
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -382,7 +407,20 @@ export default function (pi: ExtensionAPI) {
 		const k: Known = { ...(known[h.name] ?? {}) };
 		const before = JSON.stringify(k);
 		let st = await fetchStatus(h);
-		if (!st) return probeAI(h);
+		if (!st) {
+			// No status page: the AI port still tells what the model can do.
+			st = await probeAI(h);
+			if (st?.ai_available) {
+				const caps = await fetchCaps(h, idOf(h));
+				if (caps) k.caps = caps;
+			}
+			if (JSON.stringify(k) !== before) {
+				known[h.name] = k;
+				saveKnown(known);
+				if (alive) register(h);
+			}
+			return st;
+		}
 		try {
 			// The address is remembered for waking: a sleeping PC's name may not resolve.
 			k.ip = (await lookup(h.host, { family: 4 })).address;
@@ -422,7 +460,11 @@ export default function (pi: ExtensionAPI) {
 		const id = idOf(h);
 		if (!ctx.model || ctx.model.id === id) return;
 		const m = ctx.modelRegistry.find(providerOf(h), id);
-		if (m) await pi.setModel(m);
+		if (!m) return;
+		// Switching model can reset the thinking level to a default; it's the same model
+		// slot as far as the user is concerned, so keep theirs.
+		const level = pi.getThinkingLevel();
+		if (await pi.setModel(m)) pi.setThinkingLevel(level);
 	}
 
 	function say(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info") {
@@ -470,9 +512,12 @@ export default function (pi: ExtensionAPI) {
 				})
 				.catch(() => {});
 		};
+		let first = true;
 		try {
 			while (!stop.signal.aborted && alive) {
-				const st = await refresh(h);
+				// The first check can be the one just made (before_agent_start, input).
+				const st = await refresh(h, first ? 2000 : 0);
+				first = false;
 				if (!alive || stop.signal.aborted) break;
 				showStatus(ctx, h, st, opts.note);
 				if (st?.ai_available) {
@@ -487,9 +532,11 @@ export default function (pi: ExtensionAPI) {
 				if (!st) {
 					const k = known[h.name];
 					const mac = h.mac || k?.mac;
-					const broadcast = sharedBroadcast(k?.ip);
-					if (opts.wake && mac && k?.ip && broadcast) {
-						if (!woke) await sendMagicPacket(mac, k.ip, broadcast);
+					// Never reached yet (a "mac" set by hand): the name may still resolve.
+					const ip = k?.ip ?? (isIP(h.host) === 4 ? h.host : await lookupQuick(h.host));
+					const broadcast = sharedBroadcast(ip);
+					if (opts.wake && mac && ip && broadcast) {
+						if (!woke) await sendMagicPacket(mac, ip, broadcast);
 						woke = true;
 						why = "waking it up";
 					} else if (opts.patient) {
@@ -499,9 +546,11 @@ export default function (pi: ExtensionAPI) {
 							? ""
 							: !mac
 								? " It can't be woken from here yet: the PC's network card address is learned the first time it's reached while awake (or set \"mac\" in gpu-yield.json)."
-								: k?.ip && !broadcast
+								: ip && !broadcast
 									? " This computer isn't on the PC's network, so it can't wake it."
-									: "";
+									: !ip
+										? ` Its address isn't known, so it can't be woken (the name ${h.host} doesn't resolve while it's asleep; use its IP address as "host").`
+										: "";
 						say(ctx, `${describe(h, st)}.${reason}`, "warning");
 						return "no";
 					}
@@ -573,7 +622,13 @@ export default function (pi: ExtensionAPI) {
 		// Fresh model details before pi checks whether the conversation needs compacting,
 		// which it does before the run starts: a smaller context on the PC counts at once.
 		const h = hostFor(ctx);
-		if (h) await refresh(h);
+		if (!h) return;
+		// Not worth holding up the message for a PC that was just found unreachable, or
+		// that doesn't answer quickly: the cached context is used then.
+		const last = lastCheck.get(h.name);
+		if (last && !last.st && Date.now() - last.at < 30_000) return;
+		await within(1500, refresh(h));
+		await followModel(ctx, h);
 	});
 
 	// Before each run: make sure the PC can answer, waiting through a game if needed.
@@ -645,7 +700,11 @@ export default function (pi: ExtensionAPI) {
 				patient: true,
 				note: " · the task carries on when it's back",
 			});
-			if (!alive || watch.signal.aborted) return;
+			if (!alive) return;
+			if (watch.signal.aborted) {
+				if (hostFor(ctx) === h) showStatus(ctx, h, lastCheck.get(h.name)?.st); // drop the note
+				return;
+			}
 			resumeWatch = undefined;
 			// Only when it was really away: if gpu-yield says the AI is fine but requests
 			// still fail, carrying on would just fail again.
@@ -661,6 +720,11 @@ export default function (pi: ExtensionAPI) {
 		});
 	});
 
+	// Moving elsewhere in the session: the interrupted task isn't where the user is now.
+	pi.on("session_tree", async () => {
+		resumeWatch?.abort();
+	});
+
 	pi.on("session_shutdown", async () => {
 		alive = false;
 		resumeWatch?.abort();
@@ -674,7 +738,12 @@ export default function (pi: ExtensionAPI) {
 			const words = prefix.split(/\s+/);
 			const current = words.pop() ?? "";
 			const lead = words.filter(Boolean).join(" ");
-			const options = lead ? cfg.hosts.map((h) => h.name) : [...ACTIONS, ...cfg.hosts.map((h) => h.name)];
+			if (words.filter(Boolean).length > 1) return null;
+			const options = lead
+				? ACTIONS.includes(lead) && lead !== "cancel"
+					? cfg.hosts.map((h) => h.name)
+					: []
+				: [...ACTIONS, ...cfg.hosts.map((h) => h.name)];
 			const items = options
 				.filter((w) => w.startsWith(current))
 				.map((w) => ({ value: lead ? `${lead} ${w}` : w, label: w }));

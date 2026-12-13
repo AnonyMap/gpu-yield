@@ -101,8 +101,9 @@ class FakePC:
                 with fake.lock:
                     s = dict(fake.state)
                 if s["state"] != "ai":   # gpu-yield's stand-in, outside /v1
-                    return self.reply(503, {"error": "The AI on testpc is off: a game is running."},
-                                      [("Retry-After", "3")])
+                    paused = s["state"] == "paused"
+                    msg = "The AI on testpc is paused." if paused else "The AI on testpc is off: a game is running."
+                    return self.reply(503, {"error": msg}, [("Retry-After", "600" if paused else "3")])
                 self.reply(200, {"version": "0.0.0"})
 
             def do_POST(self):
@@ -441,6 +442,32 @@ def test_status_page_closed(fake):
     r, took = a.print_run()
     assert r.returncode == 0 and "Hello" in r.stdout, r.stderr
     assert "a game is running" in r.stderr and len(fake.chats()) == 1, r.stderr
+
+
+def test_status_page_closed_learns_abilities(fake):
+    """Without the status page, the model's abilities still come from the AI port, and a
+    pause there is reported rather than waited out."""
+    fake.reset(caps=["completion", "tools", "thinking"])
+    a = Agent(fake, status_port=free_port())
+    a.print_run()
+    assert "thinking" in a.cache().get("caps", []), a.cache()
+    r, _ = a.print_run(args=("--thinking", "off"))
+    assert fake.chats()[-1].get("reasoning_effort") == "none", fake.chats()[-1]
+    fake.reset(state="paused")
+    r, _ = a.print_run()
+    assert "paused" in r.stderr and "Waiting for" not in r.stderr, r.stderr
+
+
+def test_follow_keeps_thinking_level(fake):
+    """Following a model switch keeps the thinking level the user chose."""
+    fake.reset(alias="", caps=["completion", "tools", "thinking"])
+    a = Agent(fake)
+    a.print_run()
+    fake.set(model="qwq:32b")
+    r, _ = a.print_run(model="gpu-yield-testpc/qwen3:14b", args=("--thinking", "low"))
+    assert r.returncode == 0, r.stderr
+    body = fake.chats()[-1]
+    assert body["model"] == "qwq:32b" and body.get("reasoning_effort") == "low", body
 
 
 def test_no_carry_on_after_switching_model(fake):

@@ -45,7 +45,7 @@ All optional except `hosts`:
 | Setting | Default | What it does |
 |---|---|---|
 | `hosts[].name` | first part of `host` | Name shown in pi; the provider is `gpu-yield-<name>`. |
-| `hosts[].host` | | The PC's name or address. |
+| `hosts[].host` | | The PC's name or address. A `.local` name may not resolve while the PC sleeps; the extension remembers the address it last resolved to. |
 | `hosts[].port` | 11434 | gpu-yield's AI port. |
 | `hosts[].statusPort` | 11435 | gpu-yield's status page port. |
 | `hosts[].password` | `GPU_YIELD_PASSWORD` | The status page's control password, for `/gpu-yield resume` and `restart`. `"$NAME"` reads it from an environment variable. |
@@ -79,7 +79,7 @@ While a request waits for the AI to come back, the "Stop waiting" dialog (or Esc
 - **The model needs tool support.** pi always sends its tools (read, write, edit, bash), and Ollama refuses a request with tools for a model that has none. The extension warns when the loaded model can't use tools. Models imported from a single file, such as `glimmer-text`'s builds, get their chat format guessed by Ollama, and tool support depends on that guess; check with `ollama show <model>` under Capabilities.
 - **gpu-yield's fixed name** (the `alias` setting, on by default) keeps pi's model name the same whatever the PC runs. With it off, pi's model name is the model itself, and the extension switches pi to the new name before each request when the PC changes model.
 - **After switching to a model that thinks**, pi's thinking level may start at "off" in a session that began with a model that doesn't. Set it with Shift+Tab or `/thinking`. With thinking off, the extension tells Ollama so (`reasoning_effort: "none"`); a model that can't stop thinking may refuse that, and then a level other than off works.
-- **From another computer**, gpu-yield's AI and status ports have to be open on the PC (`gpu-yield firewall`). With only the AI port open, or the status page turned off, the extension still waits through games (gpu-yield's stand-in answers on the AI port), but can't read the context length or wake the PC. If you reach the PC by a name that isn't its own (a DNS alias, say), gpu-yield shows only whether the AI is available under that name; the extension then asks by IP address for the details.
+- **From another computer**, gpu-yield's AI and status ports have to be open on the PC (`gpu-yield firewall`). With only the AI port open, or the status page turned off, the extension still waits through games (gpu-yield's stand-in answers on the AI port) and reads the model's abilities, but can't read the context length, tell a game from a pause as precisely, or learn the address needed to wake the PC. If you reach the PC by a name that isn't its own (a DNS alias, say), gpu-yield shows only whether the AI is available under that name; the extension then asks by IP address for the details.
 - **One-shot runs** (`pi -p`) wait for a game to end before starting, but don't carry on a task that a game interrupts, since pi exits when the run ends.
 
 ## Tests
