@@ -2,6 +2,14 @@
 
 `gpu-yield update` shows the entries between your version and the new one.
 
+## 1.13.7 (2026-12-13)
+**Download models while the AI is paused.** Downloading, listing and deleting models used to need the AI running, so a pause (yours, or gpu-yield's own after a model that didn't fit) left you unable to fetch the smaller model that would fix it.
+
+- **On the status page**, downloads, the model list and Delete now work while paused. gpu-yield starts a second, private copy of Ollama for them: it listens on this PC only, uses no GPU, and shares the model folder. The real Ollama stays stopped and the stand-in keeps answering apps, so nothing can load a model during the pause. "Download and use" chooses the model, which loads when you resume. The private copy stops 10 minutes after the page last needed it, once the AI is back on and its downloads are done, or at once when a game starts.
+- **`gpu-yield model NAME`** works while paused the same way: it downloads the model and chooses it, and it loads (with the usual check that it fits) when you run `gpu-yield resume`.
+- **A download cut off partway is reported as failed.** When Ollama stopped mid-download (a game starting, say), the download could be shown as finished. It now has to end with Ollama's own "success". Downloading it again continues where it stopped.
+- Downloads still wait while a game runs or has just closed. With an Ollama that gpu-yield doesn't manage (`ollama_unit` changed), paused downloads are refused with that reason.
+
 ## 1.13.6 (2026-11-16)
 Hardening from an independent audit of 1.13.5. Nothing was high severity, and nothing changes for users; the firewall rules apply the next time `gpu-yield firewall` or `setup` runs.
 

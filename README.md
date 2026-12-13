@@ -155,7 +155,7 @@ gpu-yield config control_password -
 
 It asks without showing what you type; press Enter and it makes up a strong one. The page is plain HTTP on your local network, so don't reuse an important password. After 10 wrong guesses, that device is locked out for a minute, doubling up to an hour. If many devices guess at once (100 wrong passwords in 10 minutes), devices that haven't signed in during the last day are refused for 10 minutes; ones that have keep working.
 
-Downloads accept Ollama names (`qwen3.5:9b`) and Hugging Face GGUF repos (`hf.co/user/repo:Q4_K_M`), or their web links. Changes made during a game are saved and take effect when the AI comes back.
+Downloads accept Ollama names (`qwen3.5:9b`) and Hugging Face GGUF repos (`hf.co/user/repo:Q4_K_M`), or their web links. Downloading, listing and deleting models also work while the AI is paused (through a private copy of Ollama that uses no GPU), but not during a game. Changes made during a game or a pause are saved and take effect when the AI comes back.
 
 Don't want the page? `gpu-yield config status_page false`.
 

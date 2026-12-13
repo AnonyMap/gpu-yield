@@ -59,7 +59,7 @@ except ModuleNotFoundError:  # Python < 3.11
     tomllib = None
 
 APP = "gpu-yield"
-VERSION = "1.13.6"
+VERSION = "1.13.7"
 BUILTIN_REPO = "AnonyMap/gpu-yield"   # "owner/name" of the GitHub repo that `gpu-yield update` pulls from
 
 HOME = Path.home()
@@ -1226,6 +1226,83 @@ class Ollama:
         return any(k.endswith(".expert_count") and v for k, v in info.items())
 
 
+class PullHelper:
+    """A private Ollama for downloading, listing and deleting models while the AI is
+    paused. The real one stays stopped and the stand-in keeps its port, so apps still
+    can't load anything; this one listens on this PC only, on a free port, and is told to
+    use no GPU (OLLAMA_LLM_LIBRARY=cpu), so starting it doesn't touch the GPU either. It
+    shares the real one's model folder, so what it downloads is there when the AI comes
+    back. Only for the Ollama gpu-yield manages (whose program and folder it knows)."""
+
+    START_TIMEOUT = 30
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.proc = None
+        self.client = None
+
+    @staticmethod
+    def possible(cfg):
+        return cfg["ollama_unit"] == MANAGED_OLLAMA_UNIT and OLLAMA_BIN.exists()
+
+    def env(self, port):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OLLAMA_")}
+        env.update(self.cfg["ollama_env"])            # a proxy for downloads, for one
+        env.update({
+            "OLLAMA_HOST": f"127.0.0.1:{port}",
+            "OLLAMA_MODELS": str(models_dir(self.cfg)),
+            "OLLAMA_LLM_LIBRARY": "cpu",              # skip GPU discovery entirely
+            # No clean-up on start: the real Ollama may be starting (or this one stopping)
+            # around a download, and only one of them should ever tidy the folder.
+            "OLLAMA_NOPRUNE": "1",
+        })
+        env.pop("OLLAMA_VULKAN", None)
+        return env
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        """Start it (if it isn't running) and wait until it answers. True when ready."""
+        if self.alive() and self.client.ready():
+            return True
+        self.stop()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        try:
+            self.proc = subprocess.Popen([str(OLLAMA_BIN), "serve"], env=self.env(port),
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log(f"couldn't start Ollama for downloading: {e}")
+            self.proc = None
+            return False
+        self.client = Ollama(self.cfg)
+        self.client.base = f"http://127.0.0.1:{port}"
+        end = time.monotonic() + self.START_TIMEOUT
+        while time.monotonic() < end:
+            if self.client.ready():
+                return True
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.25)
+        log("Ollama for downloading didn't start")
+        self.stop()
+        return False
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
+
+
 def guards_shared_fit(cfg):
     """True where a model must leave Linux enough memory: shared-memory chips like the
     BC-250, where model and system draw on one pool and running out freezes the board."""
@@ -2185,7 +2262,7 @@ function drawModels(s) {
   const list = $("models");
   if (!models) { list.replaceChildren(el("li", {}, el("span", { class: "muted" }, modelsError || "Loading…"))); }
   else if (!models.models.length) {
-    list.replaceChildren(el("li", {}, el("span", { class: "muted" }, models.available ? "No models downloaded yet." : "Shown when the AI is running.")));
+    list.replaceChildren(el("li", {}, el("span", { class: "muted" }, models.available ? "No models downloaded yet." : "Shown when no game is running.")));
   } else {
     list.replaceChildren(...models.models.map(m => {
       const inUse = same(m.name, s.model);
@@ -2673,6 +2750,9 @@ class Watcher:
         self.trusted = {}                # devices that gave the right password -> when
         self.lock_event_at = -1e9        # last lockout event (they're rate-limited)
         self.models_cache = {"models": [], "at": 0.0}
+        self.helper = PullHelper(cfg)    # downloads while paused (see PullHelper)
+        self.helper_lock = threading.Lock()
+        self.helper_used = 0.0           # when the page last needed it
         self.wine_since = None
         self.last_used = None
         self.mac = nic_info()[1]
@@ -3167,6 +3247,23 @@ class Watcher:
                 self.finish_stop()
             self.stop_just_tried = False
             self.update_message(now)
+        self.tend_helper(now)
+
+    def tend_helper(self, now):
+        """Stop the download Ollama once it isn't wanted: at once for a game (games come
+        first, downloads included); otherwise when its downloads are done and the AI is
+        back on, or the page hasn't needed it for 10 minutes."""
+        if not self.helper.alive():
+            return
+        with self.dl_lock:
+            running = [j["name"] for j in self.downloads.values()
+                       if j["state"] == "running" and j.get("helper")]
+        idle = now - self.helper_used > 600
+        if self.games or (not running and (self.state != "paused" or idle)):
+            with self.helper_lock:
+                self.helper.stop()
+            if running:
+                log(f"stopped downloading {', '.join(running)} for the game")
 
     def health(self, now):
         """Every 15 s while the AI is on: is Ollama alive, answering, and holding our model?"""
@@ -3556,11 +3653,34 @@ class Watcher:
         return 202, {"message": f"Context set to {n}; the model reloads. "
                               f"Set your AI apps to {n} too."}
 
+    def models_client(self):
+        """The Ollama to download, list and delete models with: the real one while the AI
+        is on, or while it's paused (and no game runs) a private one that can't serve apps
+        (PullHelper). None when neither can be used now."""
+        if self.state == "ai":
+            return self.ollama if self.ollama.ready() else None
+        if self.state != "paused" or self.games or not PullHelper.possible(self.cfg):
+            return None
+        with self.helper_lock:
+            self.helper.cfg = self.cfg
+            if not self.helper.start():
+                return None
+            self.helper_used = time.monotonic()
+            return self.helper.client
+
+    def no_models_reason(self, what):
+        if self.games or self.state in ("gaming", "cooldown"):
+            return f"{what} waits until no game is running. Try again once the game has closed."
+        if self.state == "paused" and not PullHelper.possible(self.cfg):
+            return (f"{what} while paused needs the Ollama gpu-yield manages; yours is "
+                    f"{self.cfg['ollama_unit']}. Resume the AI first.")
+        return "Ollama didn't answer. Try again in a minute."
+
     def _api_pull(self, data):
         name = normalize_model_name(data.get("name"))
-        if self.state != "ai" or not self.ollama.ready():
-            return 409, {"error": "Downloads need the AI running. Try again when no game is "
-                                  "running and the AI isn't paused."}
+        client = self.models_client()
+        if client is None:
+            return 409, {"error": self.no_models_reason("Downloading")}
         with self.dl_lock:
             job = self.downloads.get(name)
             if job and job["state"] == "running":
@@ -3569,8 +3689,12 @@ class Watcher:
                 return 409, {"error": "Three downloads are already running; wait for one to finish"}
             self.downloads[name] = {"name": name, "state": "running", "status": "starting",
                                     "completed": 0, "total": 0, "error": "",
-                                    "use": bool(data.get("use")), "cancel": False, "finished": None}
-        threading.Thread(target=self._pull, args=(name,), name="download", daemon=True).start()
+                                    "use": bool(data.get("use")), "cancel": False, "finished": None,
+                                    "helper": client is not self.ollama}
+        threading.Thread(target=self._pull, args=(name, client), name="download",
+                         daemon=True).start()
+        if client is not self.ollama:
+            return 202, {"message": f"Downloading {name} while the AI stays paused"}
         return 202, {"message": f"Downloading {name}"}
 
     def _api_speed(self, data):
@@ -3632,9 +3756,9 @@ class Watcher:
         if self.cfg["alias"] and same_model(name, self.cfg["alias"]):
             return 409, {"error": f"{name} is the fixed name for your apps, not a separate "
                                   "model; it takes no extra space"}
-        if self.state != "ai" or not self.ollama.ready():
-            return 409, {"error": "Deleting needs the AI running. Try again when no game is "
-                                  "running and the AI isn't paused."}
+        client = self.models_client()
+        if client is None:
+            return 409, {"error": self.no_models_reason("Deleting")}
         # Everything that can make a model the one in use takes model_lock, so checked
         # together under it nothing can slip in between the check and the delete.
         with self.model_lock:
@@ -3650,7 +3774,7 @@ class Watcher:
                                       "Switch to another one first."}
             self.deleting.add(name)
         try:
-            self.ollama.request("/api/delete", {"model": name}, method="DELETE", timeout=30)
+            client.request("/api/delete", {"model": name}, method="DELETE", timeout=30)
         except urllib.error.HTTPError as e:
             return 400, {"error": http_error_detail(e)}
         except OSError:
@@ -3665,9 +3789,14 @@ class Watcher:
     def api_models(self):
         """Installed models (cached while Ollama is off), disk space and VRAM, for the page."""
         available = False
-        if self.state == "ai" and time.monotonic() - self.models_cache["at"] > 5:
+        client = None
+        if time.monotonic() - self.models_cache["at"] <= 5:
+            available = True
+        elif self.state in ("ai", "paused"):
+            client = self.models_client()
+        if client is not None:
             try:
-                tags = self.ollama.request("/api/tags", timeout=3).get("models", [])
+                tags = client.request("/api/tags", timeout=3).get("models", [])
                 alias = self.cfg["alias"]
                 self.models_cache = {"at": time.monotonic(), "models": sorted(
                     ({"name": m.get("name") or m.get("model"), "size": m.get("size", 0)}
@@ -3677,8 +3806,6 @@ class Watcher:
                 available = True
             except Exception:
                 pass
-        elif self.state == "ai":
-            available = True
         store = models_dir(self.cfg)
         vram = detect_memory()[1]
         if shared_memory_gpu() and shared_budget():
@@ -3696,11 +3823,12 @@ class Watcher:
             return [{k: v for k, v in job.items() if k not in ("cancel", "finished")}
                     for job in self.downloads.values()]
 
-    def _pull(self, name):
+    def _pull(self, name, client):
         job = self.downloads[name]
         layers = {}
+        finished = False
         try:
-            req = urllib.request.Request(self.ollama.base + "/api/pull",
+            req = urllib.request.Request(client.base + "/api/pull",
                                          data=json.dumps({"model": name, "stream": True}).encode(),
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=120) as r:
@@ -3715,10 +3843,15 @@ class Watcher:
                     if msg.get("error"):
                         raise RuntimeError(msg["error"])
                     job["status"] = msg.get("status", job["status"])
+                    finished = msg.get("status") == "success"
                     if msg.get("digest") and msg.get("total"):
                         layers[msg["digest"]] = (msg.get("completed", 0), msg["total"])
                         job["completed"] = sum(c for c, _ in layers.values())
                         job["total"] = sum(tot for _, tot in layers.values())
+            # Ollama ends with "success". A stream that just ends is Ollama stopping (for a
+            # game, say), not a finished download.
+            if not finished:
+                raise ConnectionError("Ollama stopped before the download finished")
             with self.model_lock:        # queued before it stops counting as "running"
                 if job["use"]:
                     self.actions.put(("model", name))
@@ -3727,8 +3860,11 @@ class Watcher:
             self.event(f"downloaded {name} (from the status page)")
         except Exception as e:
             job["state"] = "failed"
-            if self.state != "ai":
-                job["error"] = "a game started, which stops Ollama; download it again later"
+            again = "download it again later; it continues where it stopped"
+            if self.games:
+                job["error"] = f"a game started, which stops downloads; {again}"
+            elif self.state != "ai" and not job["helper"]:
+                job["error"] = f"the AI stopped ({STATE_TEXT.get(self.state, self.state)}); {again}"
             elif isinstance(e, urllib.error.HTTPError):
                 job["error"] = http_error_detail(e)
             else:
@@ -3736,6 +3872,8 @@ class Watcher:
             self.event(f"download of {name} failed: {job['error']}")
         finally:
             job["finished"] = time.monotonic()
+            if job["helper"]:
+                self.helper_used = job["finished"]    # its idle time counts from here
 
     def process_actions(self):
         """Apply what the page asked for, at most one change per pass of the main loop:
@@ -3980,6 +4118,8 @@ class Watcher:
             # costs nothing noticeable and saves the game most of the watcher's work.
             self.stop_evt.wait(max(poll, 5) if self.state == "gaming" else poll)
         self.standin.stop()
+        with self.helper_lock:
+            self.helper.stop()
         if self.page:
             self.page.stop()
             self.page = None
@@ -5338,8 +5478,11 @@ def cmd_model(args):
     o = Ollama(cfg)
     if not o.ready():
         st = read_status() or {}
+        if st.get("state") == "paused" and not st.get("games") and PullHelper.possible(cfg):
+            return model_while_paused(cfg, name, old)
         die(f"Ollama isn't running right now ({STATE_TEXT.get(st.get('state'), 'unknown state')}). "
-            "Try again when no game is running and gpu-yield isn't paused.")
+            "Try again when no game is running" + ("." if PullHelper.possible(cfg)
+                                                   else " and gpu-yield isn't paused."))
     if busy_reason(read_status()):
         die(f"{busy_reason(read_status())} is running on the status page; switching models "
             "restarts the watcher, which would cut it off. Try again when it's done")
@@ -5351,6 +5494,52 @@ def cmd_model(args):
                                     if alias else f" Set your AI apps to use {name} too."))
     if old and old != name:
         print(f"The old model is still on disk; free the space with: ollama rm {old}")
+
+
+def model_while_paused(cfg, name, old):
+    """`gpu-yield model NAME` while paused: download it with a private Ollama (the AI stays
+    off) and choose it. It's loaded, and checked for fit, when the AI is resumed."""
+    if busy_reason(read_status()):
+        die(f"{busy_reason(read_status())} is running on the status page; choosing a model "
+            "restarts the watcher, which would cut it off. Try again when it's done")
+    print("The AI is paused, so the model is downloaded now and loaded when you resume.")
+    helper = PullHelper(cfg)
+    if not helper.start():
+        die("couldn't start Ollama to download with; try again after: gpu-yield resume")
+    try:
+        try:
+            installed = helper.client.request("/api/tags", timeout=10).get("models", [])
+        except Exception:
+            installed = []
+        found = next((m for m in installed if same_model(name, tag_name(m))), None)
+        if found:
+            log(f"  {name} is already on this PC; not downloading it again")
+        else:
+            env = dict(os.environ, OLLAMA_HOST=helper.client.base.removeprefix("http://"))
+            if subprocess.run([str(OLLAMA_BIN), "pull", name], env=env).returncode:
+                warn(f"download failed; check the name, then retry with: gpu-yield model {name}")
+                sys.exit(1)
+            try:
+                found = next((m for m in helper.client.request("/api/tags", timeout=10)
+                              .get("models", []) if same_model(name, tag_name(m))), None)
+            except Exception:
+                found = None
+    finally:
+        helper.stop()
+    size, budget = (found or {}).get("size"), shared_budget()
+    if guards_shared_fit(cfg) and size and budget and size > budget:
+        warn(f"{name} ({size_text(size)}) is too big for this PC's shared memory; models up "
+             f"to about {size_text(budget)} fit. It's downloaded, but not chosen: running out "
+             "freezes the whole board.")
+        sys.exit(1)
+    alias = change_settings({"model": name})["alias"]
+    user_systemctl("restart", WATCHER_UNIT)   # the watcher picks up the new model, still paused
+    print(f"\nChose {name}; it loads when you run: gpu-yield resume"
+          + (f"\nApps set to use {alias} follow automatically." if alias
+             else f"\nSet your AI apps to use {name} too."))
+    if old and old != name:
+        print(f"The old model is still on disk; free the space with the status page, "
+              f"or after resuming: ollama rm {old}")
 
 
 def fmt_setting(value):
