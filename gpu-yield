@@ -1226,24 +1226,16 @@ class Ollama:
         return any(k.endswith(".expert_count") and v for k, v in info.items())
 
 
-def child_setup(die_with_parent):
-    """preexec_fn for a helper process: first to go if RAM runs out, and (die_with_parent)
-    killed when the thread that started it ends, so a command's helper can't outlive the
-    command. Only from the main thread: the signal comes when the starting *thread* ends,
-    and the watcher starts helpers from the page's short-lived threads (systemd stops the
-    watcher's helpers with the watcher instead)."""
-    def setup():
-        try:
-            Path("/proc/self/oom_score_adj").write_text("1000")
-        except OSError:
-            pass
-        if die_with_parent:
-            try:
-                import ctypes
-                ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-            except Exception:
-                pass
-    return setup
+def die_with_parent():
+    """preexec_fn for a command's helper: killed when the command dies, so it can't outlive
+    it. Only for a single-threaded command: the signal comes when the starting *thread*
+    ends, and Python code between fork and exec isn't safe with other threads running.
+    (The watcher's helpers are bound to the watcher's service instead.)"""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
 
 
 class PullHelper:
@@ -1300,23 +1292,31 @@ class PullHelper:
         # the real Ollama: anything on this PC that found its port could try to load a
         # model into it, and on a shared-memory board that must not take the board down.
         serve = [str(OLLAMA_BIN), "serve"]
+        # The watcher's is bound to the watcher's service, like the real Ollama: a scope is
+        # outside the service's processes, so it wouldn't be stopped with them otherwise.
+        bound = ["-p", f"BindsTo={WATCHER_UNIT}", "-p", f"After={WATCHER_UNIT}"] \
+            if self.owner == "w" else []
         scoped = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                   f"--unit=gpu-yield-download-{self.owner}-{port}", "-p", f"MemoryMax={self.MEMORY_MAX}",
-                  "-p", "MemorySwapMax=0", "--", *serve]
+                  "-p", "MemorySwapMax=0", *bound, "--", *serve]
         tries = [scoped, serve] if shutil.which("systemd-run") else [serve]
         self.client = Ollama(self.cfg)
         self.client.base = f"http://127.0.0.1:{port}"
-        main = threading.current_thread() is threading.main_thread()
         for cmd in tries:                # without a working systemd-run, plainly
             try:
-                self.proc = subprocess.Popen(cmd, env=self.env(port),
-                                             preexec_fn=child_setup(main),
-                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL)
+                # Its own process group, so a kill takes anything it started with it.
+                self.proc = subprocess.Popen(
+                    cmd, env=self.env(port), start_new_session=True,
+                    preexec_fn=die_with_parent if self.owner == "c" else None,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError as e:
                 log(f"couldn't start Ollama for downloading: {e}")
                 self.proc = None
                 continue
+            try:                         # first to go if RAM runs out (set from here: see
+                Path(f"/proc/{self.proc.pid}/oom_score_adj").write_text("1000")  # die_with_parent)
+            except OSError:
+                pass
             end = time.monotonic() + self.START_TIMEOUT
             while time.monotonic() < end and not self.abort.is_set():
                 if self.client.ready():
@@ -1346,9 +1346,16 @@ class PullHelper:
             try:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                self.kill(proc)
                 proc.wait(5)
         self.proc = None
+
+    @staticmethod
+    def kill(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)      # with anything it started
+        except OSError:
+            proc.kill()
 
     def reap(self):
         """Finish stopping one stopped with wait=False: kill it if it's still there."""
@@ -1356,7 +1363,7 @@ class PullHelper:
         if proc is None:
             return
         if proc.poll() is None:
-            proc.kill()
+            self.kill(proc)
             return
         self.zombie = None
 
@@ -3739,11 +3746,15 @@ class Watcher:
         (PullHelper), started if needed and `start`. None when neither can be used now."""
         if self.state == "ai":
             return self.ollama if self.ollama.ready() else None
+        # The pause file too: after Resume, the state says "paused" until the next pass,
+        # and a helper started then would run beside the real Ollama as it loads.
         if self.state != "paused" or self.games or not PullHelper.possible(self.cfg) \
-                or self.stop_evt.is_set():
+                or self.stop_evt.is_set() or not PAUSE_FILE.exists():
             return None
         with self.helper_lock:
             if self.helper.alive():
+                if start:                         # a download, delete or asked-for list
+                    self.helper_used = time.monotonic()
                 return self.helper.client
             if not start:
                 return None

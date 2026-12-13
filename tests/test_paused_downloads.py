@@ -99,6 +99,8 @@ gy.set_env_value("HTTPS_PROXY", "http://proxy.lan:3128")
 w = gy.Watcher(gy.load_config())
 w.ollama = Down(w.cfg)
 w.state, w.games = "paused", []
+gy.STATE_DIR.mkdir(parents=True, exist_ok=True)
+gy.PAUSE_FILE.touch()
 
 # --- listing: an unchecked GET never starts the helper; the password-checked one does
 listing = w.api_models()
@@ -107,7 +109,12 @@ code, listing = w._api_models({})
 assert code == 200 and listing["available"] and w.helper.alive(), listing
 assert "qwen3.5:9b" in [m["name"] for m in listing["models"]]
 w.helper.stop()
-ok("while paused, only a password-checked request starts the helper to list models")
+gy.PAUSE_FILE.unlink()                   # Resume pressed; the loop hasn't seen it yet
+code, listing = w._api_models({})
+assert not w.helper.alive(), "no helper beside the real Ollama starting up"
+gy.PAUSE_FILE.touch()
+ok("while paused, only a password-checked request starts the helper to list models "
+   "(and not in the moment after Resume)")
 
 # --- the main loop can't kill a helper that's starting, nor wait for it
 w.helper_used = 0.0                                  # long idle, as after 10 minutes
@@ -151,6 +158,9 @@ starts = len(serve_starts())
 code, body = w._api_delete({"name": "qwen3.5:9b"})
 assert code == 200 and "qwen3.5:9b" not in models(), body
 assert len(serve_starts()) == starts, "the running helper is reused"
+w.helper_used = 0.0
+w._api_models({})
+assert time.monotonic() - w.helper_used < 5, "using a running helper counts as use"
 code, body = w._api_delete({"name": "qwen3.5:4b"})
 assert code == 409 and "in use" in body["error"], body
 ok("while paused, the model list and delete work too, reusing the same helper")
