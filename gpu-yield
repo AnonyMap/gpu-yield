@@ -1252,7 +1252,9 @@ class PullHelper:
     MEMORY_MAX = "1G"            # it only downloads; a model loaded into it gets stopped
 
     WATCHER_SCOPES = "gpu-yield-download-w-*.scope"
-    LOG = STATE_DIR / "download-ollama.log"
+
+    def log_path(self):
+        return STATE_DIR / f"download-ollama{'' if self.owner == 'w' else '-command'}.log"
 
     def __init__(self, cfg, owner="w"):
         self.cfg = cfg
@@ -1307,15 +1309,28 @@ class PullHelper:
         tries = [scoped, serve] if shutil.which("systemd-run") else [serve]
         self.client = Ollama(self.cfg)
         self.client.base = f"http://127.0.0.1:{port}"
+        # Its output (both tries), for when it doesn't start. One file per owner, so the
+        # watcher's and a command's don't overwrite each other; no file is no reason to fail.
+        logfile = self.log_path()
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            out = open(logfile, "wb")
+        except OSError:
+            out, logfile = subprocess.DEVNULL, None
+        try:
+            return self._start(tries, port, out, logfile)
+        finally:
+            if out is not subprocess.DEVNULL:
+                out.close()              # the child keeps its own copy
+
+    def _start(self, tries, port, out, logfile):
         for cmd in tries:                # without a working systemd-run, plainly
             try:
                 # Its own process group, so a kill takes anything it started with it.
-                STATE_DIR.mkdir(parents=True, exist_ok=True)
-                with open(self.LOG, "wb") as out:   # the last start's output, for doctor
-                    self.proc = subprocess.Popen(
-                        cmd, env=self.env(port), start_new_session=True,
-                        preexec_fn=die_with_parent if self.owner == "c" else None,
-                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+                self.proc = subprocess.Popen(
+                    cmd, env=self.env(port), start_new_session=True,
+                    preexec_fn=die_with_parent if self.owner == "c" else None,
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
             except OSError as e:
                 log(f"couldn't start Ollama for downloading: {e}")
                 self.proc = None
@@ -1334,7 +1349,8 @@ class PullHelper:
             if self.abort.is_set() or self.proc.poll() is None:
                 break                    # stopped for a game, or hung: don't try again
         if not self.abort.is_set():
-            log(f"Ollama for downloading didn't start; its output is in {tilde(self.LOG)}")
+            log("Ollama for downloading didn't start"
+                + (f"; its output is in {tilde(logfile)}" if logfile else ""))
         self.stop()
         return False
 
@@ -1560,7 +1576,15 @@ def models_dir(cfg):
     # Resolved the same way for everything that uses it: the service file (systemd doesn't
     # expand ~), the private Ollama for paused downloads, and commands run from any folder.
     p = Path(custom).expanduser()
-    return p if p.is_absolute() else HOME / p
+    p = p if p.is_absolute() else HOME / p
+    # Before 1.13.8 the service got "~/x" as written, which systemd doesn't expand, so the
+    # AI kept its models in a folder literally named ~ in the home folder. Where that's
+    # the one with models, keep using it rather than lose them (doctor says to move them).
+    literal = HOME / custom
+    if custom.startswith("~") and literal != p and (literal / "manifests").is_dir() \
+            and not (p / "manifests").is_dir():
+        return literal
+    return p
 
 
 def models_free_space(path):
@@ -5111,6 +5135,13 @@ def cmd_doctor(args):
             ok(f"Ollama installed: {ver[-1] if ver else OLLAMA_BIN}")
         else:
             bad("Ollama not installed: gpu-yield setup")
+    custom = cfg["ollama_env"].get("OLLAMA_MODELS", "")
+    if custom.startswith("~") and models_dir(cfg) == HOME / custom:
+        want = Path(custom).expanduser()
+        bad(f"your models are in {HOME / custom} (a folder literally named ~, from before "
+            f"1.13.8), not in {want}. To move them: gpu-yield pause, move everything in the "
+            f"first folder into the second, then systemctl --user restart {WATCHER_UNIT} and "
+            "gpu-yield resume")
     if run(["systemctl", "is-active", "--quiet", "ollama.service"]).returncode == 0:
         bad("a system-wide ollama.service is running and competes for the port: "
             "sudo systemctl disable --now ollama.service")

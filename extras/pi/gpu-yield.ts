@@ -679,6 +679,7 @@ export default function (pi: ExtensionAPI) {
 	// Before each run: make sure the PC can answer, waiting through a game if needed.
 	pi.on("before_agent_start", async (_event, ctx) => {
 		skipResume = false;
+		standinHit = undefined; // only this run's own stand-in answer counts
 		const h = hostFor(ctx);
 		if (!h) return;
 		const st = await refresh(h, 2000);

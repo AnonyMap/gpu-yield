@@ -257,6 +257,14 @@ for given in ("~/ai-models", "ai-models"):
     assert f'OLLAMA_MODELS={want}"' in gy.ollama_unit_text(cfg), "the service gets the same path"
     assert gy.PullHelper(cfg).env(1)["OLLAMA_MODELS"] == str(want)
 ok("a models folder with ~ or a relative path is the same folder for the service and helper")
+# ...but models already kept in the literal "~" folder (before 1.13.8) aren't lost
+cfg = dict(gy.load_config(), ollama_env={"OLLAMA_MODELS": "~/old-models"})
+legacy = gy.HOME / "~/old-models"
+(legacy / "manifests").mkdir(parents=True)
+assert gy.models_dir(cfg) == legacy and f'OLLAMA_MODELS={legacy}"' in gy.ollama_unit_text(cfg)
+(gy.HOME / "old-models/manifests").mkdir(parents=True)          # moved over: the real one wins
+assert gy.models_dir(cfg) == gy.HOME / "old-models"
+ok("models in the old literal ~ folder keep being used until they're moved")
 
 # --- restarts of the AI don't wait for a private download; watcher restarts do
 w.downloads = {"x:1b": {"name": "x:1b", "state": "running", "helper": True}}
