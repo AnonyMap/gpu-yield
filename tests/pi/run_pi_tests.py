@@ -348,6 +348,16 @@ def test_wakes_sleeping_pc(fake):
             srv.server_close()
 
 
+def test_hand_set_mac_wakes_never_reached_pc(fake):
+    """A network card address set by hand wakes a PC the extension has never reached."""
+    a = Agent(fake, ollama_port=free_port(), status_port=free_port(), waitMinutes=0)
+    cfg = json.loads((a.dir / "gpu-yield.json").read_text())
+    cfg["hosts"][0]["mac"] = "aa:bb:cc:dd:ee:ff"
+    (a.dir / "gpu-yield.json").write_text(json.dumps(cfg))
+    r, _ = a.print_run()
+    assert "waking it up" in r.stderr and "Gave up" in r.stderr, r.stderr
+
+
 def test_redacted_name_uses_address(fake):
     """Under a name gpu-yield doesn't call its own, details come from the PC's IP address."""
     fake.reset(redact=True, context_length=16384)

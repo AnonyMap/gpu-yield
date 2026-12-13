@@ -187,13 +187,15 @@ async function probeAI(h: HostConfig): Promise<Status | undefined> {
 		if (r.ok) return { state: "ai", ai_available: true, aiPortOnly: true };
 		if (r.status === 503) {
 			const retry = Number(r.headers.get("retry-after")) || 30;
+			const notice = typeof r.body?.error === "string" ? r.body.error : undefined;
 			return {
-				// The stand-in asks for 10 minutes when the AI is paused (or held off), which
-				// waiting won't fix; games and their cooldown ask for less.
-				state: retry >= 600 ? "paused" : "busy",
+				// The stand-in asks for exactly 10 minutes when the AI is paused (or held off),
+				// which waiting won't fix. A game asks for 2; a cooldown for what's left of it
+				// plus 30 s, which a long cooldown can bring to 600 too, so its message decides.
+				state: retry === 600 && !notice?.startsWith("A game just closed") ? "paused" : "busy",
 				ai_available: false,
 				retry_after: retry,
-				notice: typeof r.body?.error === "string" ? r.body.error : undefined,
+				notice,
 				aiPortOnly: true,
 			};
 		}
@@ -494,6 +496,7 @@ export default function (pi: ExtensionAPI) {
 	): Promise<WaitResult> {
 		const deadline = Date.now() + cfg.waitMinutes * 60_000;
 		let woke = false;
+		let wakeIp: string | undefined; // for a PC never reached: its address, looked up once
 		let told = "";
 		const stop = new AbortController();
 		let userStopped = false;
@@ -532,8 +535,11 @@ export default function (pi: ExtensionAPI) {
 				if (!st) {
 					const k = known[h.name];
 					const mac = h.mac || k?.mac;
-					// Never reached yet (a "mac" set by hand): the name may still resolve.
-					const ip = k?.ip ?? (isIP(h.host) === 4 ? h.host : await lookupQuick(h.host));
+					// Never reached yet (a "mac" set by hand): the name may still resolve. Only
+					// looked up when it would be used, and not kept: an address is remembered
+					// only when it came with a working status page.
+					wakeIp ??= isIP(h.host) === 4 ? h.host : opts.wake && mac ? await lookupQuick(h.host) : undefined;
+					const ip = k?.ip ?? wakeIp;
 					const broadcast = sharedBroadcast(ip);
 					if (opts.wake && mac && ip && broadcast) {
 						if (!woke) await sendMagicPacket(mac, ip, broadcast);
@@ -622,7 +628,7 @@ export default function (pi: ExtensionAPI) {
 		// Fresh model details before pi checks whether the conversation needs compacting,
 		// which it does before the run starts: a smaller context on the PC counts at once.
 		const h = hostFor(ctx);
-		if (!h) return;
+		if (!h || event.streamingBehavior) return; // mid-run: the next run checks anyway
 		// Not worth holding up the message for a PC that was just found unreachable, or
 		// that doesn't answer quickly: the cached context is used then.
 		const last = lastCheck.get(h.name);
