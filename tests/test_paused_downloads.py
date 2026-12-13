@@ -249,4 +249,39 @@ w2.stop_evt.set()
 w2.run()
 assert w2.block_reason.startswith("The AI on pc is paused: an app keeps loading"), w2.block_reason
 ok("gpu-yield's own pause keeps its reason across a watcher restart")
+# --- a models folder given with ~ or relative: one place for everyone
+for given in ("~/ai-models", "ai-models"):
+    cfg = dict(gy.load_config(), ollama_env={"OLLAMA_MODELS": given})
+    want = gy.HOME / "ai-models"
+    assert gy.models_dir(cfg) == want, gy.models_dir(cfg)
+    assert f'OLLAMA_MODELS={want}"' in gy.ollama_unit_text(cfg), "the service gets the same path"
+    assert gy.PullHelper(cfg).env(1)["OLLAMA_MODELS"] == str(want)
+ok("a models folder with ~ or a relative path is the same folder for the service and helper")
+
+# --- restarts of the AI don't wait for a private download; watcher restarts do
+w.downloads = {"x:1b": {"name": "x:1b", "state": "running", "helper": True}}
+assert not w.transfers_running()
+st = {"downloads": [{"name": "x:1b", "state": "running", "helper": True}]}
+assert gy.busy_reason(st) and not gy.busy_reason(st, ai_only=True)
+w.downloads = {}
+ok("a download in the private Ollama doesn't hold up restarting the AI, but does a watcher restart")
+
+# --- a plain look never waits for a start under way
+w.helper.stop()
+w.helper_lock.acquire()
+t0 = time.monotonic()
+assert w.models_client(start=False) is None and time.monotonic() - t0 < 0.1
+w.helper_lock.release()
+ok("listing models doesn't wait while the private Ollama is starting")
+
+# --- status says who paused it, and shows downloads
+import io, contextlib
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    gy.print_status({"state": "paused", "since": time.time(), "notice": "too big", "model": "m",
+                     "downloads": [{"name": "y:7b", "state": "running", "total": 2_000_000_000,
+                                    "completed": 500_000_000, "helper": True}]})
+text = out.getvalue()
+assert "paused by gpu-yield" in text and "Download: y:7b 25% of" in text and "(while paused)" in text, text
+ok("status says when gpu-yield paused the AI itself, and shows running downloads")
 print("paused download tests passed")

@@ -59,7 +59,7 @@ except ModuleNotFoundError:  # Python < 3.11
     tomllib = None
 
 APP = "gpu-yield"
-VERSION = "1.13.7"
+VERSION = "1.13.8"
 BUILTIN_REPO = "AnonyMap/gpu-yield"   # "owner/name" of the GitHub repo that `gpu-yield update` pulls from
 
 HOME = Path.home()
@@ -1080,6 +1080,8 @@ def ollama_unit_text(cfg):
     if resolve_backend(cfg) == "vulkan" or backend_installed(cfg) is False:
         env["OLLAMA_VULKAN"] = "1"
     env.update(cfg["ollama_env"])
+    if "OLLAMA_MODELS" in env:
+        env["OLLAMA_MODELS"] = str(models_dir(cfg))
     env_lines = "\n".join(f'Environment="{systemd_quote(k)}={systemd_quote(v)}"'
                           for k, v in env.items())
     # RAM: a ceiling (Linux stops Ollama alone if it goes over), no swap (a model paged
@@ -1250,6 +1252,7 @@ class PullHelper:
     MEMORY_MAX = "1G"            # it only downloads; a model loaded into it gets stopped
 
     WATCHER_SCOPES = "gpu-yield-download-w-*.scope"
+    LOG = STATE_DIR / "download-ollama.log"
 
     def __init__(self, cfg, owner="w"):
         self.cfg = cfg
@@ -1307,10 +1310,12 @@ class PullHelper:
         for cmd in tries:                # without a working systemd-run, plainly
             try:
                 # Its own process group, so a kill takes anything it started with it.
-                self.proc = subprocess.Popen(
-                    cmd, env=self.env(port), start_new_session=True,
-                    preexec_fn=die_with_parent if self.owner == "c" else None,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                STATE_DIR.mkdir(parents=True, exist_ok=True)
+                with open(self.LOG, "wb") as out:   # the last start's output, for doctor
+                    self.proc = subprocess.Popen(
+                        cmd, env=self.env(port), start_new_session=True,
+                        preexec_fn=die_with_parent if self.owner == "c" else None,
+                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
             except OSError as e:
                 log(f"couldn't start Ollama for downloading: {e}")
                 self.proc = None
@@ -1329,7 +1334,7 @@ class PullHelper:
             if self.abort.is_set() or self.proc.poll() is None:
                 break                    # stopped for a game, or hung: don't try again
         if not self.abort.is_set():
-            log("Ollama for downloading didn't start")
+            log(f"Ollama for downloading didn't start; its output is in {tilde(self.LOG)}")
         self.stop()
         return False
 
@@ -1550,7 +1555,12 @@ def placement_note(ollama, model, share):
 def models_dir(cfg):
     """Where Ollama keeps models: OLLAMA_MODELS if set in the config, else its default."""
     custom = cfg["ollama_env"].get("OLLAMA_MODELS")
-    return Path(custom).expanduser() if custom else HOME / ".ollama/models"
+    if not custom:
+        return HOME / ".ollama/models"
+    # Resolved the same way for everything that uses it: the service file (systemd doesn't
+    # expand ~), the private Ollama for paused downloads, and commands run from any folder.
+    p = Path(custom).expanduser()
+    return p if p.is_absolute() else HOME / p
 
 
 def models_free_space(path):
@@ -2367,6 +2377,7 @@ async function act(action, body, pending) {
     const d = await r.json().catch(() => ({}));
     if (r.status === 403 && action !== "auth") { forget(); }
     if (!r.ok) {
+      if (action === "auth") pw = null;   // not sent again by the refresh below
       if (d.busy && action === "speed" && confirm(d.error + " Run the speed test anyway?"))
         { busy = false; return act("speed", { force: true }, pending); }
       say(d.error || ("Error " + r.status), true); return false;
@@ -2392,6 +2403,7 @@ async function refresh(withModels, ask) {
             headers: { "Content-Type": "application/json", "X-GPU-Yield-Password": encodeURIComponent(pw) }, body: "{}" })
         : await fetch("/api/models", { cache: "no-store" });
       const d = await m.json();
+      if (m.status === 403) { forget(); return; }   // changed on the PC: ask again
       models = m.ok ? d : null;
       modelsError = m.ok ? "" : "Couldn't list the models: " + (d.error || "error " + m.status);
     }
@@ -2952,9 +2964,11 @@ class Watcher:
         return bool(self.restart_request or self.restart_signal or self.restart_in_progress())
 
     def transfers_running(self):
-        """A download or speed test that a restart would cut off."""
+        """A download or speed test that a restart of the AI would cut off. (A download
+        running in the private Ollama, started while paused, isn't touched by one.)"""
         return self.speed["state"] == "running" or \
-            any(j["state"] == "running" for j in list(self.downloads.values()))
+            any(j["state"] == "running" and not j.get("helper")
+                for j in list(self.downloads.values()))
 
     def take_restart(self):
         """The pending restart's reason, if one should start now. Requests wait while a
@@ -3290,7 +3304,8 @@ class Watcher:
         self.games = sorted(set(games.values()))
         if paused:
             if self.state != "paused":
-                self.go_off("paused", "paused manually")
+                self.go_off("paused", "paused by gpu-yield" if self.block_reason
+                            else "paused manually")
         elif games:
             if self.state != "gaming":
                 self.go_off("gaming", "game started: " + ", ".join(self.games))
@@ -3753,7 +3768,11 @@ class Watcher:
         if self.state != "paused" or self.games or not PullHelper.possible(self.cfg) \
                 or self.stop_evt.is_set() or not PAUSE_FILE.exists():
             return None
-        with self.helper_lock:
+        # A plain look never waits for a start under way (up to 30 s): the page's request
+        # would be cut off at its deadline and show the PC as unreachable.
+        if not self.helper_lock.acquire(blocking=start):
+            return None
+        try:
             if self.helper.alive():
                 if start:                         # a download, delete or asked-for list
                     self.helper_used = time.monotonic()
@@ -3767,6 +3786,8 @@ class Watcher:
                 return None
             self.helper_used = time.monotonic()
             return self.helper.client
+        finally:
+            self.helper_lock.release()
 
     def no_models_reason(self, what):
         if self.games or self.state == "gaming":
@@ -4404,8 +4425,10 @@ def cmd_status(args):
 
 
 def print_status(st, suffix=""):
-    print(f"State:    {STATE_TEXT.get(st.get('state'), st.get('state'))}"
-          f" for {ago(time.time() - st.get('since', time.time()))}{suffix}")
+    state = STATE_TEXT.get(st.get("state"), st.get("state"))
+    if st.get("state") == "paused" and st.get("notice"):
+        state = "paused by gpu-yield (see Note)"
+    print(f"State:    {state} for {ago(time.time() - st.get('since', time.time()))}{suffix}")
     if st.get("games"):
         print(f"Games:    {', '.join(st['games'])}")
     if st.get("cooldown_remaining") is not None:
@@ -4426,6 +4449,12 @@ def print_status(st, suffix=""):
         print(f"Used:     {ago(time.time() - st['last_used'])} ago")
     if st.get("notice"):
         print(f"Note:     {st['notice']}")
+    for d in st.get("downloads") or []:
+        if d.get("state") == "running":
+            total, done = d.get("total") or 0, d.get("completed") or 0
+            progress = f"{100 * done // total}% of {size_text(total)}" if total else d.get("status", "")
+            print(f"Download: {d.get('name')} {progress}"
+                  + (" (while paused)" if d.get("helper") else ""))
     events = st.get("events") or []
     if events:
         print("Recent:")
@@ -4797,10 +4826,13 @@ def cmd_speed(args):
                   f"  (context {r.get('context_length')}, {ago(time.time() - r['at'])} ago)")
 
 
-def busy_reason(st):
-    """What a watcher restart would cut off right now (from its status file), or ""."""
+def busy_reason(st, ai_only=False):
+    """What a watcher restart would cut off right now (from its status file), or "".
+    ai_only: only what a restart of the AI alone would cut off (not a download running in
+    the private Ollama, started while paused)."""
     st = st or {}
-    busy = [d.get("name") for d in st.get("downloads") or [] if d.get("state") == "running"]
+    busy = [d.get("name") for d in st.get("downloads") or [] if d.get("state") == "running"
+            and not (ai_only and d.get("helper"))]
     if busy:
         return f"a download ({', '.join(map(str, busy))})"
     if (st.get("speed") or {}).get("state") == "running":
@@ -4838,9 +4870,9 @@ def cmd_restart(args):
     if st.get("restarting"):
         print("Already restarting; follow it with: gpu-yield status")
         return
-    if busy_reason(st):
-        die(f"{busy_reason(st)} is running; restarting would cut it off. Try again when it's "
-            "done.")
+    if busy_reason(st, ai_only=True):
+        die(f"{busy_reason(st, ai_only=True)} is running; restarting would cut it off. Try again "
+            "when it's done.")
     main = user_systemctl("show", "-p", "MainPID", "--value", WATCHER_UNIT).stdout.strip()
     pid = st.get("pid")
     if not main.isdigit() or int(main) != pid:
