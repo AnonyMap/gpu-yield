@@ -4,8 +4,8 @@
 A fake gpu-yield PC (status page + Ollama, in this process) plays each situation, and
 pi runs against it in print and RPC mode. Needs pi installed:
 
-    npm install @earendil-works/pi-coding-agent
-    PI_BIN=node_modules/.bin/pi python3 tests/pi/run_pi_tests.py
+    npm install --prefix /tmp/pi @earendil-works/pi-coding-agent
+    PI_BIN=/tmp/pi/node_modules/.bin/pi python3 tests/pi/run_pi_tests.py
 
 Without PI_BIN (or `pi` on PATH) it says so and exits 0, so the main suite doesn't need Node.
 """
@@ -70,9 +70,13 @@ class FakePC:
                     s = dict(fake.state)
                     fake.log.append({"port": "status", "path": self.path, "host": self.headers.get("Host")})
                 avail = s["state"] == "ai"
+                alias = s.get("alias", "gpu-yield")
                 snap = {"state": s["state"], "ai_available": avail,
                         "retry_after": 0 if avail else (600 if s["state"] == "paused" else 3),
-                        "model": s.get("model", ""), "alias": s.get("alias", "gpu-yield"),
+                        # like gpu-yield: the fixed name and the name apps use are only
+                        # reported once the model is ready
+                        "model": s.get("model", ""), "alias": alias if avail else "",
+                        "loaded_name": (alias or s.get("model")) if avail else None,
                         "context_length": s.get("context_length", 65536), "mac": "aa:bb:cc:dd:ee:ff",
                         "games": ["Test Game"] if s["state"] == "gaming" else [],
                         "model_status": "loaded" if avail else "", "version": "test", "port": 0}
@@ -93,6 +97,14 @@ class FakePC:
                 self.reply(404, {"error": "unknown action"})
 
         class Ollama(Base):
+            def do_GET(self):
+                with fake.lock:
+                    s = dict(fake.state)
+                if s["state"] != "ai":   # gpu-yield's stand-in, outside /v1
+                    return self.reply(503, {"error": "The AI on testpc is off: a game is running."},
+                                      [("Retry-After", "3")])
+                self.reply(200, {"version": "0.0.0"})
+
             def do_POST(self):
                 b = self.body()
                 with fake.lock:
@@ -169,12 +181,12 @@ def free_port():
 class Agent:
     """A pi config dir with the extension set up for the fake PC."""
 
-    def __init__(self, fake, host="127.0.0.1", ollama_port=None, status_port=None, **extra):
+    def __init__(self, fake, host="127.0.0.1", ollama_port=None, status_port=None, more_hosts=(), **extra):
         self.dir = Path(tempfile.mkdtemp(prefix="pi-gpu-yield-"))
         cfg = {"hosts": [{"name": "testpc", "host": host,
                           "port": ollama_port or fake.ollama.server_address[1],
                           "statusPort": status_port or fake.status.server_address[1],
-                          "password": "secret"}], "waitMinutes": 1, **extra}
+                          "password": "secret"}, *more_hosts], "waitMinutes": 1, **extra}
         (self.dir / "gpu-yield.json").write_text(json.dumps(cfg))
 
     def env(self):
@@ -186,14 +198,16 @@ class Agent:
         except (OSError, ValueError, KeyError):
             return {}
 
-    def print_run(self, prompt="say hi", timeout=60):
+    def print_run(self, prompt="say hi", timeout=60, model="gpu-yield-testpc/gpu-yield", args=()):
         t = time.monotonic()
-        r = subprocess.run([PI, "-e", str(EXT), "--print", "--model", "gpu-yield-testpc/gpu-yield", prompt],
+        r = subprocess.run([PI, "-e", str(EXT), "--print", "--model", model, *args, prompt],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env(), timeout=timeout)
         return r, time.monotonic() - t
 
-    def rpc_run(self, prompt, until, seconds, answer_select=None):
-        """Drive pi --mode rpc until `until(events)` is true or time runs out."""
+    def rpc_run(self, prompt, until, seconds, answer_select=None, actions=()):
+        """Drive pi --mode rpc until `until(events)` is true or time runs out. `actions` are
+        (condition(events), command) pairs: each command is sent once its condition holds."""
+        pending = list(actions)
         p = subprocess.Popen([PI, "-e", str(EXT), "--mode", "rpc", "--model", "gpu-yield-testpc/gpu-yield"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              text=True, env=self.env())
@@ -212,6 +226,10 @@ class Agent:
                 events.append(e)
                 if e.get("type") == "extension_ui_request" and e.get("method") == "select" and answer_select:
                     send({"type": "extension_ui_response", "id": e["id"], "value": answer_select})
+                for act in list(pending):
+                    if act[0](events):
+                        pending.remove(act)
+                        send(act[1])
                 if until(events):
                     done.set()
 
@@ -371,6 +389,74 @@ def test_resume_command(fake):
     assert notices(events) == ["Resumed."], notices(events)
     posts = fake.entries("status", "/api/pause")
     assert posts and posts[0]["body"] == {"paused": False} and posts[0]["password"] == "secret", posts
+
+
+def test_thinking_off(fake):
+    """Thinking switched off in pi is said to Ollama, which would otherwise let the model think."""
+    fake.reset(caps=["completion", "tools", "thinking"])
+    a = Agent(fake)
+    a.print_run()                      # learns the model
+    r, _ = a.print_run(args=("--thinking", "off"))
+    assert r.returncode == 0, r.stderr
+    assert fake.chats()[-1].get("reasoning_effort") == "none", fake.chats()[-1]
+
+
+def test_name_settles_only_when_ready(fake):
+    """While a game runs, gpu-yield doesn't report its fixed name; that mustn't replace the
+    model name pi uses."""
+    fake.reset(state="gaming")
+    a = Agent(fake, waitMinutes=0)
+    a.print_run()
+    assert a.cache().get("id") in (None, "gpu-yield"), a.cache()
+    fake.reset()
+    a.print_run()
+    assert a.cache().get("id") == "gpu-yield", a.cache()
+    fake.reset(state="cooldown")
+    a.print_run()
+    assert a.cache().get("id") == "gpu-yield", a.cache()
+
+
+def test_follows_model_without_fixed_name(fake):
+    """With gpu-yield's fixed name off, pi follows the model the PC switches to."""
+    fake.reset(alias="")
+    a = Agent(fake)
+    a.print_run()
+    assert a.cache().get("id") == "qwen3:14b", a.cache()
+    fake.set(model="llama3.1:8b")
+    r, _ = a.print_run(model="gpu-yield-testpc/qwen3:14b")
+    assert r.returncode == 0, r.stderr
+    assert fake.chats()[-1]["model"] == "llama3.1:8b", fake.chats()[-1]["model"]
+
+
+def test_status_page_closed(fake):
+    """Status page off or firewalled: the AI port alone decides. No waking, no waiting when
+    the AI answers; waiting through gpu-yield's stand-in when it doesn't."""
+    fake.reset()
+    a = Agent(fake, status_port=free_port())
+    r, took = a.print_run()
+    assert r.returncode == 0 and "Hello" in r.stdout and took < 10, (r.stderr, took)
+    assert "waking" not in r.stderr, r.stderr
+    fake.reset(state="gaming")
+    fake.later(5, state="ai")
+    r, took = a.print_run()
+    assert r.returncode == 0 and "Hello" in r.stdout, r.stderr
+    assert "a game is running" in r.stderr and len(fake.chats()) == 1, r.stderr
+
+
+def test_no_carry_on_after_switching_model(fake):
+    """A carry-on is for the model the task was on: switching away cancels it."""
+    fake.reset(game_on_chat=True)
+    fake.later(22, state="ai")
+    other = {"name": "otherpc", "host": "127.0.0.1", "port": fake.ollama.server_address[1],
+             "statusPort": fake.status.server_address[1]}
+    a = Agent(fake, more_hosts=[other])
+    carry = lambda ev: any("carries on" in n for n in notices(ev))
+    events = a.rpc_run("say hi", lambda ev: False, 35,
+                       actions=[(carry, {"id": "m", "type": "set_model", "provider": "gpu-yield-otherpc",
+                                         "modelId": "gpu-yield"})])
+    assert carry(events), notices(events)
+    users = [e for e in events if e.get("type") == "message_end" and e["message"].get("role") == "user"]
+    assert not any("(gpu-yield)" in json.dumps(u["message"].get("content")) for u in users), users
 
 
 def main():

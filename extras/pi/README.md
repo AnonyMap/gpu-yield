@@ -6,10 +6,10 @@ An extension for the [pi coding agent](https://github.com/earendil-works/pi) tha
 
 pi can talk to Ollama as a plain OpenAI-compatible provider, and a simple request works that way. Four things go wrong with gpu-yield in particular:
 
-1. **Thinking.** gpu-yield's fixed model name `gpu-yield` points at whichever model is loaded. When pi is told the model can think, it sends a reasoning level, and Ollama refuses the whole request if the loaded model can't think. When pi is told it can't, a model that does think can't be controlled. The extension asks Ollama what the loaded model can do (thinking, images, tools) and keeps pi's entry in step when you switch models.
+1. **Thinking.** gpu-yield's fixed model name `gpu-yield` points at whichever model is loaded. When pi is told the model can think, it sends a reasoning level, and Ollama refuses the whole request if the loaded model can't think. When pi is told it can't, a model that does think can't be controlled, not even switched off. The extension asks Ollama what the loaded model can do (thinking, images, tools) and keeps pi's entry in step when you switch models.
 2. **Context length.** pi has to know how much conversation fits, or its automatic compaction comes too late and Ollama silently drops the start of the conversation. The extension reads gpu-yield's `context_length` from the status page, so you don't set it by hand.
 3. **Output limit.** pi sends its limit as `max_completion_tokens`, which Ollama ignores. The extension uses `max_tokens`.
-4. **Games.** While a game runs, gpu-yield answers with "busy, try again in 2 minutes", but pi gives up after about 14 seconds of retries. The extension waits for the AI instead: before a request (through the game, the cooldown and the model loading, with a "Stop waiting" choice), and after a game interrupts a task partway, when it carries on with the task once the AI is back. It wakes a sleeping PC too.
+4. **Games.** While a game runs, gpu-yield answers with "busy, try again in 2 minutes", but pi gives up after about 14 seconds of retries. The extension waits for the AI instead: before a request (through the game, the cooldown and the model loading, with a "Stop waiting" choice, and waking a sleeping PC), and after a game interrupts a task partway, when it carries on with the task once the AI is back.
 
 pi's built-in llama.cpp support doesn't fit here: it manages its own `llama serve` server and would fight gpu-yield over the GPU.
 
@@ -21,7 +21,7 @@ On the computer where you run pi (not necessarily the gaming PC):
 pi install git:github.com/AnonyMap/gpu-yield
 ```
 
-That installs only this extension; gpu-yield itself stays on the gaming PC. `pi update` keeps it current.
+That installs only this extension; gpu-yield itself stays on the gaming PC. `pi update --extensions` updates it (plain `pi update` updates pi itself).
 
 Then tell it where your PCs are, in `~/.pi/agent/gpu-yield.json`:
 
@@ -52,7 +52,7 @@ All optional except `hosts`:
 | `hosts[].mac` | learned | The PC's network card address, for waking it. Learned from the status page the first time the PC is reached. |
 | `waitMinutes` | 30 | How long to wait for the AI before giving up. |
 | `autoResume` | true | Carry on with a task a game interrupted, once the AI is back. |
-| `wake` | true | Wake a sleeping PC when a request needs it. |
+| `wake` | true | Wake a sleeping PC when you send it a request. Only from a computer on the PC's own network. |
 | `maxTokens` | 8192 | Longest reply, capped at a quarter of the context. |
 
 What the extension last saw of each PC (model, context, abilities, network address) is kept in `~/.pi/agent/gpu-yield-cache.json`, so pi starts with the right details even while the PC is asleep or gaming.
@@ -70,21 +70,23 @@ The footer shows the PC behind the current model: ready (with its model and cont
 - `refresh` – read the model details again
 - `cancel` – don't carry on an interrupted task
 
-Typing anything while it waits to carry on a task cancels the carry-on. It gives up carrying on after three tries in a row that fail.
+When a game interrupts a task, the footer says the task carries on when the AI is back, and you can keep using pi meanwhile. Sending anything else, switching model, moving elsewhere in the session or `/gpu-yield cancel` cancels the carry-on. It doesn't wake a PC that went to sleep mid-task (that was likely on purpose), and it stops carrying on after three tries in a row that fail.
+
+While a request waits for the AI to come back, the "Stop waiting" dialog (or Escape) is the way to cancel it. RPC clients get it as a `select` request to answer.
 
 ## Good to know
 
 - **The model needs tool support.** pi always sends its tools (read, write, edit, bash), and Ollama refuses a request with tools for a model that has none. The extension warns when the loaded model can't use tools. Models imported from a single file, such as `glimmer-text`'s builds, get their chat format guessed by Ollama, and tool support depends on that guess; check with `ollama show <model>` under Capabilities.
-- **Keep gpu-yield's fixed name on** (the `alias` setting, on by default). With it off, pi's model name is the model itself, and switching models on the PC makes pi's selection disappear until you pick the new one.
-- **After switching to a model that thinks**, pi's thinking level may start at "off" in a session that began with a model that doesn't. Set it with Shift+Tab or `/thinking`.
-- **From another computer**, gpu-yield's AI and status ports have to be open on the PC (`gpu-yield firewall`). If you reach the PC by a name that isn't its own (a DNS alias, say), gpu-yield shows only whether the AI is available under that name; the extension then asks by IP address for the details.
+- **gpu-yield's fixed name** (the `alias` setting, on by default) keeps pi's model name the same whatever the PC runs. With it off, pi's model name is the model itself, and the extension switches pi to the new name before each request when the PC changes model.
+- **After switching to a model that thinks**, pi's thinking level may start at "off" in a session that began with a model that doesn't. Set it with Shift+Tab or `/thinking`. With thinking off, the extension tells Ollama so (`reasoning_effort: "none"`); a model that can't stop thinking may refuse that, and then a level other than off works.
+- **From another computer**, gpu-yield's AI and status ports have to be open on the PC (`gpu-yield firewall`). With only the AI port open, or the status page turned off, the extension still waits through games (gpu-yield's stand-in answers on the AI port), but can't read the context length or wake the PC. If you reach the PC by a name that isn't its own (a DNS alias, say), gpu-yield shows only whether the AI is available under that name; the extension then asks by IP address for the details.
 - **One-shot runs** (`pi -p`) wait for a game to end before starting, but don't carry on a task that a game interrupts, since pi exits when the run ends.
 
 ## Tests
 
-`tests/pi/run_pi_tests.py` runs the real pi against a simulated gpu-yield PC: the request's shape, thinking models, waiting through a game, pauses, waking, the restricted status under another name, carrying on after a game, stopping the wait, and the commands.
+`tests/pi/run_pi_tests.py` runs the real pi against a simulated gpu-yield PC: the request's shape, thinking models and thinking off, waiting through a game, pauses, waking, the restricted status under another name, a closed status page, model names changing, carrying on after a game (and not after switching model), stopping the wait, and the commands. The waking test sends a wake-up packet for a made-up network card on the local network.
 
 ```bash
-npm install @earendil-works/pi-coding-agent
-PI_BIN=node_modules/.bin/pi python3 tests/pi/run_pi_tests.py
+npm install --prefix /tmp/pi @earendil-works/pi-coding-agent
+PI_BIN=/tmp/pi/node_modules/.bin/pi python3 tests/pi/run_pi_tests.py
 ```
