@@ -1226,6 +1226,26 @@ class Ollama:
         return any(k.endswith(".expert_count") and v for k, v in info.items())
 
 
+def child_setup(die_with_parent):
+    """preexec_fn for a helper process: first to go if RAM runs out, and (die_with_parent)
+    killed when the thread that started it ends, so a command's helper can't outlive the
+    command. Only from the main thread: the signal comes when the starting *thread* ends,
+    and the watcher starts helpers from the page's short-lived threads (systemd stops the
+    watcher's helpers with the watcher instead)."""
+    def setup():
+        try:
+            Path("/proc/self/oom_score_adj").write_text("1000")
+        except OSError:
+            pass
+        if die_with_parent:
+            try:
+                import ctypes
+                ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+            except Exception:
+                pass
+    return setup
+
+
 class PullHelper:
     """A private Ollama for downloading, listing and deleting models while the AI is
     paused. The real one stays stopped and the stand-in keeps its port, so apps still
@@ -1235,11 +1255,17 @@ class PullHelper:
     back. Only for the Ollama gpu-yield manages (whose program and folder it knows)."""
 
     START_TIMEOUT = 30
+    MEMORY_MAX = "1G"            # it only downloads; a model loaded into it gets stopped
 
-    def __init__(self, cfg):
+    WATCHER_SCOPES = "gpu-yield-download-w-*.scope"
+
+    def __init__(self, cfg, owner="w"):
         self.cfg = cfg
+        self.owner = owner               # "w" the watcher's, "c" a command's
         self.proc = None
+        self.zombie = None
         self.client = None
+        self.abort = threading.Event()   # a game: give up starting at once
 
     @staticmethod
     def possible(cfg):
@@ -1270,37 +1296,69 @@ class PullHelper:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        try:
-            self.proc = subprocess.Popen([str(OLLAMA_BIN), "serve"], env=self.env(port),
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
-        except OSError as e:
-            log(f"couldn't start Ollama for downloading: {e}")
-            self.proc = None
-            return False
+        # Under its own memory ceiling, without swap and first to go if RAM runs out, like
+        # the real Ollama: anything on this PC that found its port could try to load a
+        # model into it, and on a shared-memory board that must not take the board down.
+        serve = [str(OLLAMA_BIN), "serve"]
+        scoped = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                  f"--unit=gpu-yield-download-{self.owner}-{port}", "-p", f"MemoryMax={self.MEMORY_MAX}",
+                  "-p", "MemorySwapMax=0", "--", *serve]
+        tries = [scoped, serve] if shutil.which("systemd-run") else [serve]
         self.client = Ollama(self.cfg)
         self.client.base = f"http://127.0.0.1:{port}"
-        end = time.monotonic() + self.START_TIMEOUT
-        while time.monotonic() < end:
-            if self.client.ready():
-                return True
-            if self.proc.poll() is not None:
-                break
-            time.sleep(0.25)
-        log("Ollama for downloading didn't start")
+        main = threading.current_thread() is threading.main_thread()
+        for cmd in tries:                # without a working systemd-run, plainly
+            try:
+                self.proc = subprocess.Popen(cmd, env=self.env(port),
+                                             preexec_fn=child_setup(main),
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
+            except OSError as e:
+                log(f"couldn't start Ollama for downloading: {e}")
+                self.proc = None
+                continue
+            end = time.monotonic() + self.START_TIMEOUT
+            while time.monotonic() < end and not self.abort.is_set():
+                if self.client.ready():
+                    return True
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(0.25)
+            if self.abort.is_set() or self.proc.poll() is None:
+                break                    # stopped for a game, or hung: don't try again
+        if not self.abort.is_set():
+            log("Ollama for downloading didn't start")
         self.stop()
         return False
 
-    def stop(self):
-        proc, self.proc = self.proc, None
-        if proc is None or proc.poll() is not None:
+    def stop(self, wait=True):
+        """Stop it. wait=False only asks it to stop (the main loop mustn't wait); the
+        process is reaped by alive() or the next stop()."""
+        proc = self.proc
+        if proc is None:
             return
-        proc.terminate()
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+            proc.terminate()
+            if not wait:
+                self.zombie = proc
+                self.proc = None
+                return
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(5)
+        self.proc = None
+
+    def reap(self):
+        """Finish stopping one stopped with wait=False: kill it if it's still there."""
+        proc = self.zombie
+        if proc is None:
+            return
+        if proc.poll() is None:
             proc.kill()
-            proc.wait(5)
+            return
+        self.zombie = None
 
 
 def guards_shared_fit(cfg):
@@ -2307,17 +2365,23 @@ async function act(action, body, pending) {
     say(d.message || "");
     return true;
   } catch (e) { say("Couldn't reach the PC: " + e.message, true); return false; }
-  finally { busy = false; await refresh(true); }
+  finally { busy = false; await refresh(true, true); }
 }
 function forget() { pw = null; try { localStorage.removeItem(KEY); } catch (e) {} renderControls(); }
 
-async function refresh(withModels) {
+// `ask`: a fresh look the user asked for (opening, unlocking, an action). While the AI is
+// paused, only these read the model list with the password, which may start the private
+// Ollama that downloads; the timer's look just takes what's there.
+async function refresh(withModels, ask) {
   try {
     const r = await fetch("/status", { cache: "no-store" });
     snap = await r.json();
     renderStatus(snap);
     if (pw && snap.controls && (withModels || !models)) {
-      const m = await fetch("/api/models", { cache: "no-store" });
+      const m = ask && snap.state === "paused"
+        ? await fetch("/api/models", { method: "POST", cache: "no-store",
+            headers: { "Content-Type": "application/json", "X-GPU-Yield-Password": encodeURIComponent(pw) }, body: "{}" })
+        : await fetch("/api/models", { cache: "no-store" });
       const d = await m.json();
       models = m.ok ? d : null;
       modelsError = m.ok ? "" : "Couldn't list the models: " + (d.error || "error " + m.status);
@@ -2331,7 +2395,7 @@ $("unlock").addEventListener("submit", async ev => {
   pw = $("pw").value;
   if (await act("auth", {}, "Checking…")) {
     try { localStorage.setItem(KEY, pw); } catch (e) {}
-    $("pw").value = ""; say("Unlocked."); refresh(true);
+    $("pw").value = ""; say("Unlocked."); refresh(true, true);
   } else { pw = null; renderControls(); }
 });
 $("lock").addEventListener("click", ev => { ev.preventDefault(); forget(); say("Locked on this device."); });
@@ -2349,10 +2413,10 @@ $("pull").addEventListener("submit", ev => {
 $("speedbtn").addEventListener("click", () => act("speed", {}, "Starting the speed test…"));
 $("evmore").addEventListener("click", () => { allEvents = !allEvents; renderStatus(snap); });
 
-renderStatus(snap); renderControls(); refresh(true);
+renderStatus(snap); renderControls(); refresh(true, true);
 // Nothing to show in a hidden tab, so a phone or laptop left on the page costs the PC nothing.
 setInterval(() => { if (document.hidden) return; tick++; refresh(tick % 5 === 0); }, 3000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(true); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(true, true); });
 </script>
 </body></html>
 """
@@ -3253,17 +3317,26 @@ class Watcher:
         """Stop the download Ollama once it isn't wanted: at once for a game (games come
         first, downloads included); otherwise when its downloads are done and the AI is
         back on, or the page hasn't needed it for 10 minutes."""
-        if not self.helper.alive():
+        self.helper.reap()
+        if self.games:
+            self.helper.abort.set()      # one starting now gives up at once
+        # Never wait for the lock here: a page request may be starting the helper (up to
+        # 30 s), and the loop must keep watching for games meanwhile.
+        if not self.helper_lock.acquire(blocking=False):
             return
-        with self.dl_lock:
-            running = [j["name"] for j in self.downloads.values()
-                       if j["state"] == "running" and j.get("helper")]
-        idle = now - self.helper_used > 600
-        if self.games or (not running and (self.state != "paused" or idle)):
-            with self.helper_lock:
-                self.helper.stop()
-            if running:
-                log(f"stopped downloading {', '.join(running)} for the game")
+        try:
+            if not self.helper.alive():
+                return
+            with self.dl_lock:
+                running = [j["name"] for j in self.downloads.values()
+                           if j["state"] == "running" and j.get("helper")]
+            idle = now - self.helper_used > 600
+            if self.games or (not running and (self.state != "paused" or idle)):
+                self.helper.stop(wait=False)
+                if running:
+                    log(f"stopped downloading {', '.join(running)} for the game")
+        finally:
+            self.helper_lock.release()
 
     def health(self, now):
         """Every 15 s while the AI is on: is Ollama alive, answering, and holding our model?"""
@@ -3441,7 +3514,9 @@ class Watcher:
                                  f"gpu-yield resume on {self.host}{remote}.")
             self.event("paused the AI: " + self.block_reason, "error")
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            PAUSE_FILE.touch()            # step() turns this into a pause on the next pass
+            # step() turns this into a pause on the next pass. The reason goes in the file,
+            # so a watcher restart (choosing a model, say) still gives it, not "manually".
+            PAUSE_FILE.write_text(self.block_reason)
             return
         if not self.given_up():
             self.start_warm()
@@ -3625,7 +3700,7 @@ class Watcher:
         name = normalize_model_name(data.get("name"))
         if self.cfg["alias"] and same_model(name, self.cfg["alias"]):
             raise ValueError(f"{name} is the fixed name; pick the model it should point at")
-        listing = self.api_models()
+        listing = self.api_models(start=True)
         installed = [m["name"] for m in listing["models"]]
         if not installed and not listing["available"]:
             return 409, {"error": "Can't check which models are downloaded while the AI is off. "
@@ -3653,15 +3728,27 @@ class Watcher:
         return 202, {"message": f"Context set to {n}; the model reloads. "
                               f"Set your AI apps to {n} too."}
 
-    def models_client(self):
+    def _api_models(self, data):
+        """The model list, asked for with the password: while paused, it may start the
+        download helper to read it (an unchecked GET never does)."""
+        return 200, self.api_models(start=True)
+
+    def models_client(self, start=True):
         """The Ollama to download, list and delete models with: the real one while the AI
         is on, or while it's paused (and no game runs) a private one that can't serve apps
-        (PullHelper). None when neither can be used now."""
+        (PullHelper), started if needed and `start`. None when neither can be used now."""
         if self.state == "ai":
             return self.ollama if self.ollama.ready() else None
-        if self.state != "paused" or self.games or not PullHelper.possible(self.cfg):
+        if self.state != "paused" or self.games or not PullHelper.possible(self.cfg) \
+                or self.stop_evt.is_set():
             return None
         with self.helper_lock:
+            if self.helper.alive():
+                return self.helper.client
+            if not start:
+                return None
+            self.helper_used = time.monotonic()   # before starting: not "idle" meanwhile
+            self.helper.abort.clear()
             self.helper.cfg = self.cfg
             if not self.helper.start():
                 return None
@@ -3669,12 +3756,16 @@ class Watcher:
             return self.helper.client
 
     def no_models_reason(self, what):
-        if self.games or self.state in ("gaming", "cooldown"):
+        if self.games or self.state == "gaming":
             return f"{what} waits until no game is running. Try again once the game has closed."
+        if self.state == "cooldown":
+            return f"{what} waits until the AI is back after the game (about a minute)."
         if self.state == "paused" and not PullHelper.possible(self.cfg):
             return (f"{what} while paused needs the Ollama gpu-yield manages; yours is "
                     f"{self.cfg['ollama_unit']}. Resume the AI first.")
-        return "Ollama didn't answer. Try again in a minute."
+        if self.state == "paused":
+            return "Ollama for downloading didn't start. Try again, or resume the AI first."
+        return f"Ollama isn't answering ({self.warm_status}). Try again in a minute."
 
     def _api_pull(self, data):
         name = normalize_model_name(data.get("name"))
@@ -3786,14 +3877,16 @@ class Watcher:
         self.event(f"deleted {name} (from the status page)")
         return 200, {"message": f"Deleted {name}"}
 
-    def api_models(self):
-        """Installed models (cached while Ollama is off), disk space and VRAM, for the page."""
+    def api_models(self, start=False):
+        """Installed models (cached while Ollama is off), disk space and VRAM, for the page.
+        While paused the list comes from the download helper if it's running; `start`
+        (only for password-checked requests) starts it."""
         available = False
         client = None
         if time.monotonic() - self.models_cache["at"] <= 5:
             available = True
         elif self.state in ("ai", "paused"):
-            client = self.models_client()
+            client = self.models_client(start=start)
         if client is not None:
             try:
                 tags = client.request("/api/tags", timeout=3).get("models", [])
@@ -3860,7 +3953,7 @@ class Watcher:
             self.event(f"downloaded {name} (from the status page)")
         except Exception as e:
             job["state"] = "failed"
-            again = "download it again later; it continues where it stopped"
+            again = "download it again; if that's soon, it continues where it stopped"
             if self.games:
                 job["error"] = f"a game started, which stops downloads; {again}"
             elif self.state != "ai" and not job["helper"]:
@@ -4077,6 +4170,11 @@ class Watcher:
         ensure_ollama_unit(self.cfg)
         # Start from a known state: whatever Ollama was doing, it may carry an old config.
         self.ollama.stop()
+        # A download helper left by a watcher that was killed (in its own scope, it isn't
+        # stopped with the watcher's processes).
+        user_systemctl("stop", PullHelper.WATCHER_SCOPES)
+        if PAUSE_FILE.exists():           # a pause gpu-yield made itself keeps its reason
+            self.block_reason = _read_text(PAUSE_FILE).strip()[:2000]
         (STATE_DIR / "status.json").unlink(missing_ok=True)   # pre-1.5 location
         previous = read_status() or {}                            # survives watcher restarts
         self.last_used = previous.get("last_used")
@@ -4118,11 +4216,13 @@ class Watcher:
             # costs nothing noticeable and saves the game most of the watcher's work.
             self.stop_evt.wait(max(poll, 5) if self.state == "gaming" else poll)
         self.standin.stop()
-        with self.helper_lock:
-            self.helper.stop()
         if self.page:
             self.page.stop()
             self.page = None
+        self.helper.abort.set()
+        with self.helper_lock:          # after the page: nothing can start another now
+            self.helper.stop()
+            self.helper.reap()
         self.event("watcher stopped")
 
     def sync_page(self):
@@ -5503,10 +5603,11 @@ def model_while_paused(cfg, name, old):
         die(f"{busy_reason(read_status())} is running on the status page; choosing a model "
             "restarts the watcher, which would cut it off. Try again when it's done")
     print("The AI is paused, so the model is downloaded now and loaded when you resume.")
-    helper = PullHelper(cfg)
-    if not helper.start():
-        die("couldn't start Ollama to download with; try again after: gpu-yield resume")
+    helper = PullHelper(cfg, owner="c")
+    found = None
     try:
+        if not helper.start():
+            die("couldn't start Ollama to download with; try again after: gpu-yield resume")
         try:
             installed = helper.client.request("/api/tags", timeout=10).get("models", [])
         except Exception:
@@ -5516,7 +5617,16 @@ def model_while_paused(cfg, name, old):
             log(f"  {name} is already on this PC; not downloading it again")
         else:
             env = dict(os.environ, OLLAMA_HOST=helper.client.base.removeprefix("http://"))
-            if subprocess.run([str(OLLAMA_BIN), "pull", name], env=env).returncode:
+            pull = subprocess.Popen([str(OLLAMA_BIN), "pull", name], env=env)
+            while pull.poll() is None:
+                time.sleep(2)
+                games = (read_status() or {}).get("games")
+                if games:                # games come first, as for the page's downloads
+                    pull.terminate()
+                    pull.wait()
+                    die(f"stopped: a game started ({', '.join(map(str, games))}). Run the same "
+                        "command again afterwards; it continues where it stopped if that's soon.")
+            if pull.returncode:
                 warn(f"download failed; check the name, then retry with: gpu-yield model {name}")
                 sys.exit(1)
             try:
@@ -5524,6 +5634,9 @@ def model_while_paused(cfg, name, old):
                               .get("models", []) if same_model(name, tag_name(m))), None)
             except Exception:
                 found = None
+    except KeyboardInterrupt:
+        print("\nStopped. Run the same command again to continue the download.")
+        sys.exit(130)
     finally:
         helper.stop()
     size, budget = (found or {}).get("size"), shared_budget()
@@ -5532,6 +5645,10 @@ def model_while_paused(cfg, name, old):
              f"to about {size_text(budget)} fit. It's downloaded, but not chosen: running out "
              "freezes the whole board.")
         sys.exit(1)
+    if busy_reason(read_status()):       # started on the page meanwhile
+        die(f"{name} is downloaded, but {busy_reason(read_status())} is running on the status "
+            f"page now, and choosing it restarts the watcher. When that's done, run: "
+            f"gpu-yield model {name}")
     alias = change_settings({"model": name})["alias"]
     user_systemctl("restart", WATCHER_UNIT)   # the watcher picks up the new model, still paused
     print(f"\nChose {name}; it loads when you run: gpu-yield resume"

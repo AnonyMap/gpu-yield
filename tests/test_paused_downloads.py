@@ -100,6 +100,35 @@ w = gy.Watcher(gy.load_config())
 w.ollama = Down(w.cfg)
 w.state, w.games = "paused", []
 
+# --- listing: an unchecked GET never starts the helper; the password-checked one does
+listing = w.api_models()
+assert not w.helper.alive() and not listing["available"], "a GET mustn't start a process"
+code, listing = w._api_models({})
+assert code == 200 and listing["available"] and w.helper.alive(), listing
+assert "qwen3.5:9b" in [m["name"] for m in listing["models"]]
+w.helper.stop()
+ok("while paused, only a password-checked request starts the helper to list models")
+
+# --- the main loop can't kill a helper that's starting, nor wait for it
+w.helper_used = 0.0                                  # long idle, as after 10 minutes
+real_start = gy.PullHelper.start
+def slow_start(self):
+    time.sleep(1.0)
+    return real_start(self)
+gy.PullHelper.start = slow_start
+import threading
+t = threading.Thread(target=w.models_client)
+t.start()
+time.sleep(0.2)
+t0 = time.monotonic()
+w.tend_helper(time.monotonic())                      # lands during the start
+assert time.monotonic() - t0 < 0.1, "the loop waited for the start"
+t.join()
+w.tend_helper(time.monotonic())
+assert w.helper.alive(), "a just-started helper isn't idle"
+gy.PullHelper.start = real_start
+ok("a helper that's starting is neither waited for nor stopped as idle by the main loop")
+
 # --- download while paused, then use it
 code, body = w._api_pull({"name": "qwen3.5:4b", "use": True})
 assert code == 202 and "paused" in body["message"], body
@@ -132,6 +161,7 @@ w.tend_helper(now)
 assert w.helper.alive(), "kept while paused and recently used"
 w.tend_helper(now + 601)
 assert not w.helper.alive(), "stopped after 10 idle minutes"
+w.tend_helper(time.monotonic())                 # reaps it
 w.models_client()
 w.state = "ai"
 w.tend_helper(time.monotonic())
@@ -179,6 +209,19 @@ assert ("restart", gy.WATCHER_UNIT) in calls
 assert serve_starts()[-1]["OLLAMA_LLM_LIBRARY"] == "cpu"
 ok("`gpu-yield model NAME` while paused downloads it the same way and chooses it for resume")
 
+# a game starting mid-download stops the command's download too
+data = json.loads(STORE.read_text()); data["pull_delay"] = 0.5; STORE.write_text(json.dumps(data))
+statuses = iter([{"state": "paused", "games": []}] * 3)
+gy.read_status = lambda: next(statuses, {"state": "paused", "games": ["Some Game"]})
+try:
+    gy.cmd_model(types.SimpleNamespace(name="slow:7b"))
+    raise AssertionError("should stop for the game")
+except SystemExit:
+    pass
+assert "slow:7b" not in models() and gy.load_config()["model"] == "tiny:1b"
+data["pull_delay"] = 0.02; STORE.write_text(json.dumps(data))
+ok("`gpu-yield model` stops its download when a game starts, and doesn't choose the model")
+
 gy.read_status = lambda: {"state": "paused", "games": ["Some Game"]}
 try:
     gy.cmd_model(types.SimpleNamespace(name="other:1b"))
@@ -186,4 +229,14 @@ try:
 except SystemExit:
     pass
 ok("...but not while a game is running")
+# --- a pause gpu-yield made itself keeps its reason across a watcher restart
+gy.STATE_DIR.mkdir(parents=True, exist_ok=True)
+gy.PAUSE_FILE.write_text("The AI on pc is paused: an app keeps loading big:70b.")
+gy.user_systemctl = lambda *a: types.SimpleNamespace(returncode=0, stdout="", stderr="")
+w2 = gy.Watcher(gy.load_config())
+w2.ollama = Down(w2.cfg)
+w2.stop_evt.set()
+w2.run()
+assert w2.block_reason.startswith("The AI on pc is paused: an app keeps loading"), w2.block_reason
+ok("gpu-yield's own pause keeps its reason across a watcher restart")
 print("paused download tests passed")

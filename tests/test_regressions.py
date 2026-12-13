@@ -163,7 +163,7 @@ w.actions.queue.clear()
 w.downloads = {"c:1": {"name": "c:1", "state": "running", "use": True}}
 assert w._api_delete({"name": "c:1"})[0] == 409
 w.downloads = {}
-w.api_models = lambda: {"models": [{"name": "b:1"}], "available": True}
+w.api_models = lambda start=False: {"models": [{"name": "b:1"}], "available": True}
 w.deleting.add("b:1")
 assert w._api_model({"name": "b:1"})[0] == 409, "switched to a model being deleted"
 w.deleting.clear()
