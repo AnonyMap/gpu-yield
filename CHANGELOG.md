@@ -2,6 +2,13 @@
 
 `gpu-yield update` shows the entries between your version and the new one.
 
+## 1.14.0 (unreleased)
+- Verify model placement before saving a fallback, serialize warmups, coordinate downloads and deletion, and recheck idle time before automatic installs.
+- Added dashboard, explain and calibrate commands, per-model context presets, optional idle unloading and interrupted download recovery.
+- Added loopback and restricted profiles, optional HTTPS, named inference clients, private status, control history and optional signed updates.
+- Wake now exits nonzero when readiness cannot be confirmed unless --no-wait was requested.
+- The standalone download is built from src/ with tools/build.py.
+
 ## 1.13.8 (2026-12-13)
 Fixes from a review of 1.13.7's paused downloads and how they fit with the rest.
 

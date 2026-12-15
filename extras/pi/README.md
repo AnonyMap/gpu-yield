@@ -46,6 +46,9 @@ All optional except `hosts`:
 |---|---|---|
 | `hosts[].name` | first part of `host` | Name shown in pi; the provider is `gpu-yield-<name>`. |
 | `hosts[].host` | | The PC's name or address. A `.local` name may not resolve while the PC sleeps; the extension remembers the address it last resolved to. |
+| `hosts[].token` | none | Inference token or environment reference. Enables HTTPS for both ports and defaults inference to 11436. |
+| `hosts[].statusTls` | false | Use HTTPS for the status page and controls. |
+| `hosts[].tls` | false | Use HTTPS for inference. |
 | `hosts[].port` | 11434 | gpu-yield's AI port. |
 | `hosts[].statusPort` | 11435 | gpu-yield's status page port. |
 | `hosts[].password` | `GPU_YIELD_PASSWORD` | The status page's control password, for `/gpu-yield resume` and `restart`. `"$NAME"` reads it from an environment variable. |
@@ -56,6 +59,18 @@ All optional except `hosts`:
 | `maxTokens` | 8192 | Longest reply, capped at a quarter of the context. |
 
 What the extension last saw of each PC (model, context, abilities, network address) is kept in `~/.pi/agent/gpu-yield-cache.json`, so pi starts with the right details even while the PC is asleep or gaming.
+
+## Restricted access
+
+For a [restricted host](../../docs/operations.md#network-profiles), store its token in the pi process environment and reference it in `~/.pi/agent/gpu-yield.json`.
+
+```json
+{"hosts":[{"host":"gaming-pc.local","name":"gaming-pc","token":"$GAMING_PC_TOKEN"}]}
+```
+
+Use a hostname covered by the certificate. For a private CA, start pi with `NODE_EXTRA_CA_CERTS` pointing to its PEM certificate. Reload pi after configuration changes and restart it after changing environment variables. The status page still has its own optional control password. If only the status page uses TLS, set `statusTls` alone.
+
+The footer shows when an idle model will load on demand. A private status display hides the context, model and MAC, so automatic discovery is limited. Keep the fixed name enabled and provide the MAC manually if you need Wake-on-LAN.
 
 ## Using it
 
@@ -83,6 +98,8 @@ While a request waits for the AI to come back, the "Stop waiting" dialog (or Esc
 - **One-shot runs** (`pi -p`) wait for a game to end before starting, but don't carry on a task that a game interrupts, since pi exits when the run ends.
 
 ## Tests
+
+Run `node tests/pi/offline.mjs` from the repository root with Node 22.13+ for the offline provider and token checks.
 
 `tests/pi/run_pi_tests.py` runs the real pi against a simulated gpu-yield PC: the request's shape, thinking models and thinking off, waiting through a game, pauses, waking, the restricted status under another name, a closed status page, model names changing, carrying on after a game (and not after switching model), stopping the wait, and the commands. The waking test sends a wake-up packet for a made-up network card on the local network.
 

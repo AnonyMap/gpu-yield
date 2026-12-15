@@ -30,6 +30,9 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 
 type HostConfig = {
+	token?: string;
+	tls: boolean;
+	statusTls: boolean;
 	name: string;
 	host: string;
 	port: number; // Ollama's (the AI's) port
@@ -113,7 +116,10 @@ function loadConfig(): Config {
 		hosts.push({
 			name,
 			host,
-			port: Number(h.port) || 11434,
+			token: resolveSecret(h.token),
+			tls: h.tls === true || !!h.token,
+			statusTls: h.statusTls === true || !!h.token,
+			port: Number(h.port) || (h.token ? 11436 : 11434),
 			statusPort: Number(h.statusPort) || 11435,
 			password:
 				resolveSecret(h.password) ??
@@ -153,8 +159,8 @@ function saveKnown(known: Record<string, Known>) {
 
 // ---------------------------------------------------------------- talking to gpu-yield
 
-function urlFor(host: string, port: number, path: string): string {
-	return `http://${isIP(host) === 6 ? `[${host}]` : host}:${port}${path}`;
+function urlFor(host: string, port: number, path: string, tls = false): string {
+	return `${tls ? "https" : "http"}://${isIP(host) === 6 ? `[${host}]` : host}:${port}${path}`;
 }
 
 async function getJson(url: string, timeoutMs: number, init?: RequestInit) {
@@ -170,9 +176,13 @@ async function getJson(url: string, timeoutMs: number, init?: RequestInit) {
 	return { ok: res.ok, status: res.status, headers: res.headers, body };
 }
 
+function authHeaders(h: HostConfig): Record<string, string> {
+	return h.token ? { Authorization: `Bearer ${h.token}` } : {};
+}
+
 async function fetchStatus(h: HostConfig, via = h.host): Promise<Status | undefined> {
 	try {
-		const r = await getJson(urlFor(via, h.statusPort, "/status"), 3000);
+		const r = await getJson(urlFor(via, h.statusPort, "/status", h.statusTls), 3000);
 		return r.ok && r.body && typeof r.body === "object" ? (r.body as Status) : undefined;
 	} catch {
 		return undefined; // asleep, off, or the status page is turned off or firewalled
@@ -183,7 +193,7 @@ async function fetchStatus(h: HostConfig, via = h.host): Promise<Status | undefi
  *  whether the AI answers: Ollama answers, or gpu-yield's stand-in says it's busy. */
 async function probeAI(h: HostConfig): Promise<Status | undefined> {
 	try {
-		const r = await getJson(urlFor(h.host, h.port, "/api/version"), 3000);
+		const r = await getJson(urlFor(h.host, h.port, "/api/version", h.tls), 3000, { headers: authHeaders(h) });
 		if (r.ok) return { state: "ai", ai_available: true, aiPortOnly: true };
 		if (r.status === 503) {
 			const retry = Number(r.headers.get("retry-after")) || 30;
@@ -207,9 +217,9 @@ async function probeAI(h: HostConfig): Promise<Status | undefined> {
 
 async function fetchCaps(h: HostConfig, model: string): Promise<string[] | undefined> {
 	try {
-		const r = await getJson(urlFor(h.host, h.port, "/api/show"), 4000, {
+		const r = await getJson(urlFor(h.host, h.port, "/api/show", h.tls), 4000, {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { ...authHeaders(h), "Content-Type": "application/json" },
 			body: JSON.stringify({ model }),
 		});
 		return r.ok && Array.isArray(r.body?.capabilities) ? r.body.capabilities.map(String) : undefined;
@@ -221,7 +231,7 @@ async function fetchCaps(h: HostConfig, model: string): Promise<string[] | undef
 function describe(h: HostConfig, st: Status | undefined): string {
 	if (!st) return `${h.name}: not reachable (asleep, off, or not on this network)`;
 	if (st.ai_available)
-		return `${h.name}: ready${st.model ? ` · ${st.model}` : ""}${st.context_length ? ` · ${Math.round(st.context_length / 1024)}K context` : ""}`;
+		return `${h.name}: ${st.model_status?.startsWith("idle") ? "idle (loads on request)" : "ready"}${st.model ? ` · ${st.model}` : ""}${st.context_length ? ` · ${Math.round(st.context_length / 1024)}K context` : ""}`;
 	const why =
 		st.state === "gaming"
 			? `a game is running${st.games?.length ? ` (${st.games.join(", ")})` : ""}`
@@ -361,9 +371,9 @@ export default function (pi: ExtensionAPI) {
 		const id = idOf(h);
 		pi.registerProvider(providerOf(h), {
 			name: `gpu-yield (${h.name})`,
-			baseUrl: urlFor(h.host, h.port, "/v1"),
+			baseUrl: urlFor(h.host, h.port, "/v1", h.tls),
 			api: "openai-completions",
-			apiKey: "ollama", // Ollama takes no key; pi needs one to list the model
+			apiKey: h.token ?? "ollama",
 			models: [
 				{
 					id,
@@ -597,7 +607,7 @@ export default function (pi: ExtensionAPI) {
 		if (!h.password)
 			return `no control password for ${h.name}: set GPU_YIELD_PASSWORD (or "password" in gpu-yield.json) to the one from: gpu-yield config control_password -`;
 		try {
-			const r = await getJson(urlFor(h.host, h.statusPort, path), 10_000, {
+			const r = await getJson(urlFor(h.host, h.statusPort, path, h.statusTls), 10_000, {
 				method: "POST",
 				headers: { "Content-Type": "application/json", "X-GPU-Yield-Password": encodeURIComponent(h.password) },
 				body: JSON.stringify(body),

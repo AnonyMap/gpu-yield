@@ -94,7 +94,7 @@ class FakeOllama:
             raise urllib.error.HTTPError(self.base, 500, "err", None, io.BytesIO(body))
 
     def loaded(self):
-        return []
+        return [{"name": "gpt-oss:20b", "context_length": 65536}]
 
 
 vram = {"used": 15 * 2**30}

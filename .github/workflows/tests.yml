@@ -17,6 +17,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install zstd
         run: sudo apt-get install -y zstd
+      - name: Check standalone build
+        run: python3 tools/build.py --check
       - name: Self-test
         run: python3 gpu-yield --version
       - name: Run tests
@@ -47,5 +49,7 @@ jobs:
           ln -s "$RUNNER_TEMP/pi/node_modules" node_modules
           "$RUNNER_TEMP/pi/node_modules/.bin/tsc" --noEmit --strict --target ES2022 --module NodeNext \
             --moduleResolution NodeNext --skipLibCheck --types node extras/pi/gpu-yield.ts
+      - name: Offline pi profiles
+        run: node tests/pi/offline.mjs
       - name: Run the extension against the real pi
         run: PI_BIN="$RUNNER_TEMP/pi/node_modules/.bin/pi" python3 tests/pi/run_pi_tests.py

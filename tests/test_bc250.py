@@ -68,7 +68,7 @@ class Stub:
                            {"name": "small:1", "size": 6 * GiB, "digest": "e"}]}
     def warm(self, name=None): self.calls.append(("warm", name))
     def loaded(self):
-        return [{"name": "big:1", "size": self.size, "size_vram": self.size * self.share // 100}]
+        return [{"name": "big:1", "context_length": 65536, "size": self.size, "size_vram": self.size * self.share // 100}]
     def stop(self): return True
     def is_moe(self, m): return False
 

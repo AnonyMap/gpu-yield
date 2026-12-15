@@ -147,6 +147,7 @@ w.step({}, False, False, 200.0)
 assert w.state == "ai" and not warms and w.given_up(), "cooldown over: no reload"
 w2 = watcher(FakeOllama())
 w2.give_up_on_ram()
+w2.ollama.wait_ready = lambda *args: False
 gy.Watcher.start_warm(w2)               # e.g. gpu-yield restart: a fresh try
 w2.warm_gen += 1                        # (the load thread isn't needed here)
 w2.ollama.start = lambda: False         # then one start fails

@@ -10,6 +10,8 @@ It's a single Python file with no dependencies, built for [Bazzite](https://bazz
 
 > **About this project:** gpu-yield was written with AI (Claude, an AI coding assistant) by someone who is not a software developer. Each change goes through automated tests and a separate AI review, but no professional programmer has checked it, and you should know that before you install it. The code is fully open under the [MIT license](LICENSE): anyone can use it, change it, and read it to check what it does.
 
+**New in 1.14** · [Managing several PCs](docs/operations.md#several-computers) · [Model calibration](docs/operations.md#models-and-calibration) · [Restricted LAN setup](docs/operations.md#network-profiles) · [Building from source](docs/development.md)
+
 ## Install
 
 You need:
@@ -59,7 +61,10 @@ Run it as your normal user; it asks for `sudo` only for the firewall and Wake-on
   - It restarts the AI after sleep.
 - **Wake-on-LAN:** `gpu-yield wake` from another computer wakes the PC and waits until the AI answers.
 - **An extension for the [pi coding agent](https://github.com/earendil-works/pi)** that waits through games instead of failing, carries on interrupted tasks and keeps pi's model details in step (see [Connecting apps](#connecting-apps)).
-- **Safe updates:** `gpu-yield update` checks the new version before using it, and `rollback` undoes it. Automatic updates are optional and never interrupt a game or a conversation.
+- **Several PCs.** Compare models, VRAM and availability with `gpu-yield dashboard`, or add other PCs to the browser page.
+- **Model presets.** Choose a context per model, benchmark smaller contexts with `gpu-yield calibrate`, and optionally unload models after idle time.
+- **Network profiles.** Keep everything local, share directly on a trusted LAN, or use HTTPS with a separate token per inference client.
+- **Safe updates:** `gpu-yield update` checks the new version before using it, and `rollback` undoes it. Automatic updates check for games and active work again before installation.
 - **Support for the AMD BC-250** and other chips where the GPU shares system memory.
 
 ## Why use it
@@ -153,7 +158,7 @@ To turn on the controls, set a password on the gaming PC:
 gpu-yield config control_password -
 ```
 
-It asks without showing what you type; press Enter and it makes up a strong one. The page is plain HTTP on your local network, so don't reuse an important password. After 10 wrong guesses, that device is locked out for a minute, doubling up to an hour. If many devices guess at once (100 wrong passwords in 10 minutes), devices that haven't signed in during the last day are refused for 10 minutes; ones that have keep working.
+It asks without showing what you type; press Enter and it makes up a strong one. The default page uses HTTP. [HTTPS is optional](docs/operations.md#network-profiles), so don't reuse an important password. After 10 wrong guesses, that device is locked out for a minute, doubling up to an hour. If many devices guess at once (100 wrong passwords in 10 minutes), devices that haven't signed in during the last day are refused for 10 minutes; ones that have keep working.
 
 Downloads accept Ollama names (`qwen3.5:9b`) and Hugging Face GGUF repos (`hf.co/user/repo:Q4_K_M`), or their web links. Downloading, listing and deleting models also work while the AI is paused (through a private copy of Ollama that uses no GPU), but not during a game. Changes made during a game or a pause are saved and take effect when the AI comes back.
 
@@ -180,6 +185,8 @@ Don't want the page? `gpu-yield config status_page false`.
 
 Websites can't read this from your browser, since it names the PC and its network card. Opened under a name that isn't the PC's own name or IP address, `/status` gives only `state`, `ai_available`, `retry_after`, `cooldown_remaining`, `version` and `port`, with `redacted: true`. For `gpu-yield wake`, use the PC's IP address or its own name (like `NAME.local`) once, so it can learn the network card address.
 </details>
+
+The optional `resume_downloads` setting restores interrupted page downloads after games and watcher restarts. Use `gpu-yield explain` to see which processes currently match the game rules. [Operations guide](docs/operations.md)
 
 ## From other computers, sleep and Wake-on-LAN
 
@@ -239,8 +246,8 @@ The model reloads once after an update.
 
 ## Concerns and limits
 
-- **Ollama has no password.** Anyone who can reach port 11434 can use the AI. Setup opens it to your local network only, for IPv4 and IPv6; never forward it on your router.
-- **Updates are trusted on GitHub alone.** Updates come from this repository over HTTPS and are checked for damage, but they aren't signed. Anyone who took over the repository could ship an update, and with `auto_update` on it would install within a day. Leave automatic updates off if that matters to you, and read the [changelog](CHANGELOG.md) before updating. Ollama downloads are checked against the checksums Ollama publishes with each release.
+- **Direct Ollama access has no password.** The default trusted profile listens on all interfaces and relies on your firewall. Anyone who can reach port 11434 can use the AI. Never forward it on your router. See [network profiles](docs/operations.md#network-profiles) for local and restricted modes.
+- **Updates trust GitHub by default.** You can [require a detached signature](docs/development.md#release-signatures) with a pinned public key if your release source publishes signatures. Anyone who took over the repository could ship an update, and with `auto_update` on it would install within a day. Leave automatic updates off if that matters to you, and read the [changelog](CHANGELOG.md) before updating. Ollama downloads are checked against the checksums Ollama publishes with each release.
 - **Other people with accounts on the PC** can make gpu-yield think a game is running, which keeps the AI off. That's by design, since their games need the GPU too.
 - **Short gaps.** Connections are refused for under a second each time the AI stops or starts.
 - **Native Linux games outside Steam** have to be added to `extra_processes`.
@@ -258,6 +265,9 @@ The model reloads once after an update.
 |---|---|
 | `gpu-yield setup` | Install or repair. Options: `--model NAME`, `--context TOKENS`, `--backend auto\|rocm\|vulkan`, `--reinstall`, `--skip-pull`, `--no-firewall`, `-y` |
 | `gpu-yield status [--host HOST]` | Current state, here or on another PC |
+| `gpu-yield dashboard [HOST ...] [--watch] [--wake HOST]` | Compare PCs, optionally wake one |
+| `gpu-yield explain` | Show the watcher state, matching games and cooldown |
+| `gpu-yield calibrate [--apply]` | Benchmark verified context sizes and recommend one |
 | `gpu-yield doctor` | Check everything and suggest fixes |
 | `gpu-yield pause` / `resume` | Keep the AI off until resumed (survives reboots) |
 | `gpu-yield restart` | Unload the model, free GPU memory, reload it, and name anything else holding GPU memory |
@@ -281,6 +291,16 @@ Change settings with `gpu-yield config NAME VALUE`. Values are checked before th
 | `backend` | `"auto"` | `rocm` on cards ROCm supports (RX 7000/9000, RX 6800/6900, Radeon VII, Ryzen AI Max), `vulkan` on the rest. Apply a change with `setup --reinstall` |
 | `port`, `status_port` | `11434`, `11435` | The AI's port and the status page's port |
 | `status_page` | `true` | Serve the status page |
+| `network_profile` | `trusted` | `local`, `trusted` or `restricted` |
+| `gateway_port` | 11436 | HTTPS inference in restricted mode |
+| `tls_cert`, `tls_key` | empty | Certificate chain and private key files for HTTPS |
+| `clients` | empty table | Named inference clients and token digests |
+| `private_status` | false | Limit published status to availability |
+| `dashboard_hosts` | empty list | Other PCs shown on this PC's page |
+| `resume_downloads` | false | Restore interrupted page downloads |
+| `idle_unload_minutes` | 0 | Managed Ollama idle timeout, zero keeps models loaded |
+| `models` | empty table | Context presets on model selection |
+| `update_public_key` | empty | Require a signed gpu-yield update |
 | `control_password` | none | Turns on the page's controls; at least 8 characters |
 | `cooldown_seconds` | `45` | Wait after a game closes before reloading |
 | `poll_seconds` | `2` | How often to check for games |
@@ -314,6 +334,8 @@ journalctl --user -u gpu-yield -u gpu-yield-ollama -f
 ```
 
 ### Tests
+
+Edit the Python files in `src/` and run `python3 tools/build.py` to regenerate the standalone download. The [development guide](docs/development.md) covers the source layout, offline checks, integration tests and release process.
 
 The tests run on GitHub for every change, against simulated games, a simulated Ollama and simulated hardware. To run them yourself you need Python 3.11+ and `zstd`:
 

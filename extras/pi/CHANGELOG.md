@@ -1,5 +1,9 @@
 # gpu-yield for pi: changelog
 
+## 1.2.0 (unreleased)
+- Connect to the restricted inference gateway over HTTPS with a per-host token.
+- Support separate status HTTPS and show when an idle model loads on demand.
+
 ## 1.1.0 (2026-12-13)
 - A game starting mid-task stops the request at gpu-yield's first "busy" answer, instead of after pi's three retries (about 14 seconds and three wasted requests); the task carries on when the AI is back, as before. One-shot runs (`pi -p`) still show gpu-yield's message.
 - The footer is checked again every minute while pi is idle, so it follows games starting and ending.
