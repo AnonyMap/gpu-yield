@@ -2,14 +2,17 @@
 
 `gpu-yield update` shows the entries between your version and the new one.
 
-## 1.14.0 (unreleased)
+## 1.14.1 (2026-12-15)
+Fixes from a review of 1.14.0.
+- The inference gateway gives a client 60 seconds to send its request, not 20 minutes, and a long response is no longer cut off at 20 minutes. Gateway requests must use the selected model at its context and can't set keep_alive.
+- A missing release signature is reported as such. Calibrate --apply refuses when the model has a preset. With idle unloading, a model killed for memory is still noticed. Fits are recorded again when Ollama doesn't report the context. A config error keeps answering apps on the LAN in the trusted profile.
+
+## 1.14.0 (2026-12-14)
 - Verify model placement before saving a fallback, serialize warmups, coordinate downloads and deletion, and recheck idle time before automatic installs.
 - Added dashboard, explain and calibrate commands, per-model context presets, optional idle unloading and interrupted download recovery.
 - Added loopback and restricted profiles, optional HTTPS, named inference clients, private status, control history and optional signed updates.
 - Wake now exits nonzero when readiness cannot be confirmed unless --no-wait was requested.
 - The standalone download is built from src/ with tools/build.py.
-- Review fixes: the inference gateway gives a client 60 seconds to send its request, not 20 minutes, and a long response is no longer cut off at 20 minutes. Gateway requests must use the selected model at its context and can't set keep_alive.
-- A missing release signature is reported as such. Calibrate --apply refuses when the model has a preset. With idle unloading, a model killed for memory is still noticed. Fits are recorded again when Ollama doesn't report the context. A config error keeps answering apps on the LAN in the trusted profile.
 
 ## 1.13.8 (2026-12-13)
 Fixes from a review of 1.13.7's paused downloads and how they fit with the rest.
