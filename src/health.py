@@ -186,6 +186,11 @@ class Health:
         model, ctx = self.cfg["model"], int(self.cfg["context_length"])
         if self.cfg["idle_unload_minutes"]:
             if not models and self.warm_status.startswith(("ready", "idle")):
+                # Unloaded since the last check: on time, or killed for memory? Checked once
+                # per unload, not on every pass while idle.
+                if self.warm_status.startswith("ready") and self.note_ollama_exit() == "repeated":
+                    self.give_up_on_ram()
+                    return
                 self.warm_status = "idle (loads on request)"
                 self.empty_checks = 0
                 return

@@ -453,8 +453,11 @@ SPEED_TOPICS = ("the history of lighthouses", "how bread rises", "the water cycl
                 "the invention of the printing press")
 
 
-def verified_fit(models, target, context, digest=None):
+def verified_fit(models, target, context, digest=None, strict=False):
+    """The target is fully on the GPU at this context. Older Ollama versions don't report
+    the context; `strict` (calibration, which compares contexts) requires it."""
     return fits(models) and any(same_model(tag_name(m), target) and
-                                m.get("context_length") == context and
+                                (m.get("context_length") == context or
+                                 not strict and m.get("context_length") is None) and
                                 (not digest or not m.get("digest") or m["digest"] == digest)
                                 for m in models)

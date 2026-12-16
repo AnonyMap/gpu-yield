@@ -14,8 +14,11 @@ cfg = dict(gy.DEFAULTS, model="m", alias="", context_length=8192)
 row = dict(name="m:latest", size=100, size_vram=100, context_length=8192)
 assert gy.verified_fit([row], "m", 8192)
 assert not gy.verified_fit([dict(row, digest="previous")], "m", 8192, "wanted")
-for change in (dict(name="other"), dict(context_length=4096), dict(context_length=None), dict(size_vram=60)):
+for change in (dict(name="other"), dict(context_length=4096), dict(size_vram=60)):
     assert not gy.verified_fit([dict(row, **change)], "m", 8192)
+# An Ollama that doesn't report the context still records a fit; calibration needs it.
+assert gy.verified_fit([dict(row, context_length=None)], "m", 8192)
+assert not gy.verified_fit([dict(row, context_length=None)], "m", 8192, strict=True)
 w = gy.Watcher(cfg)
 w.state, w.warm_status, w.mac = "ai", "ready", "fake"
 w.warming = True
@@ -139,20 +142,44 @@ w.state = "ai"
 response = io.BytesIO(b'{"done":true}')
 response.status = 200
 response.getheader = lambda k: None
-handler = object.__new__(gy.InferenceHandler)
-handler.server = Args(watcher=w)
-handler.headers = {"Authorization": "Bearer example", "Content-Length": "2"}
-handler.rfile, handler.wfile = io.BytesIO(b"{}"), io.BytesIO()
-handler.command, handler.path = "POST", "/api/chat"
-handler.send_response = lambda status: None
-handler.end_headers = lambda: None
+read_done = []
+
+
+def gateway_handler(body):
+    h = object.__new__(gy.InferenceHandler)
+    h.server = Args(watcher=w, request_read=read_done.append)
+    h.request = object()
+    h.headers = {"Authorization": "Bearer example", "Content-Length": str(len(body))}
+    h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
+    h.command, h.path = "POST", "/api/chat"
+    h.codes = []
+    h.send_response = h.codes.append
+    h.send_header = lambda *a: None
+    h.end_headers = lambda: None
+    return h
+
+
+handler = gateway_handler(json.dumps({"model": "m", "keep_alive": -1,
+                                      "options": {"num_ctx": 10**6}}).encode())
 with patch.object(gy.http.client, "HTTPConnection") as http:
     http.return_value.getresponse.return_value = response
     handler.do_POST()
     assert handler.wfile.getvalue() == b'{"done":true}'
     assert not w.clients.snapshot()
-    assert "Authorization" not in http.return_value.request.call_args.args[-1]
+    sent = http.return_value.request.call_args.args
+    assert "Authorization" not in sent[-1]
+    assert json.loads(sent[2]) == {"model": "m", "options": {"num_ctx": 8192}}
+    assert read_done == [handler.request]   # the read deadline ends once the request is in
 ok("inference response streams through the gateway and releases its slot")
+
+for body, code in ((b'{"model":"big:70b"}', 403), (b'not json', 400), (b'[]', 400)):
+    handler = gateway_handler(body)
+    with patch.object(gy.http.client, "HTTPConnection") as http:
+        handler.do_POST()
+        http.assert_not_called()
+    assert handler.codes == [code], (body, handler.codes)
+assert gy.InferenceServer.DEADLINE <= 60
+ok("gateway serves only the selected model, at its context, with a short read deadline")
 
 gy.STATE_DIR.mkdir(parents=True, exist_ok=True)
 key, pub = gy.STATE_DIR / "test.key", gy.STATE_DIR / "test.pub"

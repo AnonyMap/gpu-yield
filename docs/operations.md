@@ -41,7 +41,7 @@ Use `gpu-yield wake gaming-pc.local && my-script` when the next command requires
 
 Run `gpu-yield calibrate` with the desired model fully loaded after two minutes of inactivity. Keep other clients idle. The benchmark changes Ollama's prompt cache. It measures token rates at 4096, 8192, 16384, 32768 and 65536 tokens up to the current verified context, ending at the original size. It skips larger sizes and stops on a game, changed selection or unconfirmed placement. It needs Ollama to report the loaded context and full GPU placement.
 
-The recommendation is the largest tested context within 10% of the best generation rate. Results in `~/.local/state/gpu-yield/calibration/` are keyed by model, PCI device address, backend and reported VRAM. Rerun after hardware or model changes. With `--apply`, a changed recommendation updates the current context and restarts the watcher. To restore a size each time you select a model, copy the printed preset to the config file.
+The recommendation is the largest tested context within 10% of the best generation rate. Results in `~/.local/state/gpu-yield/calibration/` are keyed by model, PCI device address, backend and reported VRAM. Rerun after hardware or model changes. With `--apply`, a changed recommendation updates the current context and restarts the watcher. If the model has a preset, `--apply` refuses: edit the preset instead. To restore a size each time you select a model, copy the printed preset to the config file.
 
 ```toml
 [models."example:9b"]
@@ -117,6 +117,6 @@ For HTTPS on just the page, set the two TLS paths in the trusted profile. Direct
 
 ### Gateway limits
 
-The gateway forwards fixed-length JSON requests up to 16 MiB, including streaming responses. GET supports `/api/version`, `/api/tags`, `/api/ps` and `/v1/models`. POST supports `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings`. Use the status page for model administration.
+The gateway forwards fixed-length JSON requests up to 16 MiB, including streaming responses. A client has 60 seconds to send its whole request; after that a response can stream for as long as it takes. AI requests must name the selected model or its alias. The gateway sets `num_ctx` to the configured context and drops `keep_alive`, so a client can't load something that doesn't fit or keep it loaded. GET supports `/api/version`, `/api/tags`, `/api/ps` and `/v1/models`. POST supports `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings`. Use the status page for model administration.
 
 One remote inference runs at a time. Other requests wait in arrival order for up to two minutes. The page lists active and waiting client names. The gateway does not store prompt content. Local direct requests bypass this queue. Games still take priority and queued requests receive a retry response.

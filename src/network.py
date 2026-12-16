@@ -73,8 +73,30 @@ class ClientQueue:
             return rows
 
 
+def gateway_body(cfg, body):
+    """A remote client may use only the selected model, at the selected context, and may
+    not change how long it stays loaded: a different model or a bigger context could go
+    past what fits, which on a shared-memory board freezes the whole PC."""
+    try:
+        data = json.loads(body or b"{}")
+    except (ValueError, RecursionError):
+        raise ValueError("Send a JSON request body")
+    if not isinstance(data, dict):
+        raise ValueError("Send a JSON request body")
+    allowed = [m for m in (cfg["model"], cfg["alias"]) if m]
+    if not any(same_model(str(data.get("model", "")), m) for m in allowed):
+        raise ValueError(f"This gateway serves only {' or '.join(allowed) or 'the selected model'}")
+    data.pop("keep_alive", None)
+    options = data.get("options")
+    if isinstance(options, dict) and "num_ctx" in options:
+        options["num_ctx"] = int(cfg["context_length"])
+    return json.dumps(data).encode()
+
+
 class InferenceServer(PageServer):
-    DEADLINE = 1200
+    # For reading the request only (see request_read): a slow client can't hold a slot
+    # before it has authenticated, and a long generation isn't cut off afterwards.
+    DEADLINE = 60
 
 
 class InferenceHandler(BaseHTTPRequestHandler):
@@ -110,7 +132,13 @@ class InferenceHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if len(body) != length:
             return
+        self.server.request_read(self.request)
         inference = self.command == "POST" and self.path != "/api/show"
+        if inference:
+            try:
+                body = gateway_body(w.cfg, body)
+            except ValueError as e:
+                return self.reject(400 if "JSON" in str(e) else 403, str(e))
         if w.state != "ai":
             return self.reject(503, w.standin.message, w.standin.retry_after)
         if inference and w.warming:

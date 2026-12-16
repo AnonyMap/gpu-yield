@@ -1921,9 +1921,12 @@ SPEED_TOPICS = ("the history of lighthouses", "how bread rises", "the water cycl
                 "the invention of the printing press")
 
 
-def verified_fit(models, target, context, digest=None):
+def verified_fit(models, target, context, digest=None, strict=False):
+    """The target is fully on the GPU at this context. Older Ollama versions don't report
+    the context; `strict` (calibration, which compares contexts) requires it."""
     return fits(models) and any(same_model(tag_name(m), target) and
-                                m.get("context_length") == context and
+                                (m.get("context_length") == context or
+                                 not strict and m.get("context_length") is None) and
                                 (not digest or not m.get("digest") or m["digest"] == digest)
                                 for m in models)
 
@@ -2071,7 +2074,7 @@ def cmd_calibrate(args):
     if limit < 4096:
         die("calibration needs at least 4096 tokens for the benchmark prompt")
     server = Ollama(cfg)
-    if not verified_fit(server.loaded(), name, limit):
+    if not verified_fit(server.loaded(), name, limit, strict=True):
         die("current model, context and full GPU placement must be confirmed before calibration")
     rows = []
     print("Context    Read tok/s   Write tok/s")
@@ -2080,7 +2083,7 @@ def cmd_calibrate(args):
             if not calibration_allowed(cfg, name):
                 die("calibration interrupted by a change of state")
             row = speed_test(server, name, ctx, label=model)
-            if not verified_fit(server.loaded(), name, ctx):
+            if not verified_fit(server.loaded(), name, ctx, strict=True):
                 die(f"could not confirm placement at {ctx}, stopping calibration")
             rows.append(row)
             print(f"{ctx:7}    {row['read_tps']:10.1f}   {row['write_tps']:11.1f}")
@@ -2106,6 +2109,9 @@ def cmd_calibrate(args):
     if args.apply and recommendation != limit:
         if not calibration_allowed(cfg, name) or load_config() != cfg:
             die("settings or usage changed, leaving the recommendation unapplied")
+        if any(same_model(m, model) for m in cfg["models"]):
+            die(f"{model} has a context preset in {CONFIG_FILE}, which wins the next time it's "
+                "selected: change context_length in that preset instead; nothing applied")
         cmd_config(argparse.Namespace(key="context_length", value=str(recommendation)))
 
 
@@ -3065,8 +3071,30 @@ class ClientQueue:
             return rows
 
 
+def gateway_body(cfg, body):
+    """A remote client may use only the selected model, at the selected context, and may
+    not change how long it stays loaded: a different model or a bigger context could go
+    past what fits, which on a shared-memory board freezes the whole PC."""
+    try:
+        data = json.loads(body or b"{}")
+    except (ValueError, RecursionError):
+        raise ValueError("Send a JSON request body")
+    if not isinstance(data, dict):
+        raise ValueError("Send a JSON request body")
+    allowed = [m for m in (cfg["model"], cfg["alias"]) if m]
+    if not any(same_model(str(data.get("model", "")), m) for m in allowed):
+        raise ValueError(f"This gateway serves only {' or '.join(allowed) or 'the selected model'}")
+    data.pop("keep_alive", None)
+    options = data.get("options")
+    if isinstance(options, dict) and "num_ctx" in options:
+        options["num_ctx"] = int(cfg["context_length"])
+    return json.dumps(data).encode()
+
+
 class InferenceServer(PageServer):
-    DEADLINE = 1200
+    # For reading the request only (see request_read): a slow client can't hold a slot
+    # before it has authenticated, and a long generation isn't cut off afterwards.
+    DEADLINE = 60
 
 
 class InferenceHandler(BaseHTTPRequestHandler):
@@ -3102,7 +3130,13 @@ class InferenceHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if len(body) != length:
             return
+        self.server.request_read(self.request)
         inference = self.command == "POST" and self.path != "/api/show"
+        if inference:
+            try:
+                body = gateway_body(w.cfg, body)
+            except ValueError as e:
+                return self.reject(400 if "JSON" in str(e) else 403, str(e))
         if w.state != "ai":
             return self.reject(503, w.standin.message, w.standin.retry_after)
         if inference and w.warming:
@@ -3612,6 +3646,11 @@ class Health:
         model, ctx = self.cfg["model"], int(self.cfg["context_length"])
         if self.cfg["idle_unload_minutes"]:
             if not models and self.warm_status.startswith(("ready", "idle")):
+                # Unloaded since the last check: on time, or killed for memory? Checked once
+                # per unload, not on every pass while idle.
+                if self.warm_status.startswith("ready") and self.note_ollama_exit() == "repeated":
+                    self.give_up_on_ram()
+                    return
                 self.warm_status = "idle (loads on request)"
                 self.empty_checks = 0
                 return
@@ -4858,7 +4897,10 @@ def load_config_or_wait():
     if u and u.group(1) != MANAGED_OLLAMA_UNIT:
         user_systemctl("stop", u.group(1))     # your own Ollama must not keep the GPU either
     standin = StandIn(port)
-    standin.local_only = True
+    # The profile from the file if it says one; trusted (the default) answers the LAN, so
+    # apps there hear why the AI is off. Anything unreadable stays on this PC.
+    profile = re.search(r"""^\s*network_profile\s*=\s*["']?(\w*)""", _read_text(CONFIG_FILE), re.M)
+    standin.local_only = bool(profile) and profile.group(1) != "trusted"
     standin.message = (f"The AI server on {socket.gethostname()} is off: gpu-yield's config "
                        f"file has an error ({CONFIG_FILE}).")
     standin.retry_after = 600
@@ -6725,7 +6767,13 @@ def fetch_latest(cfg):
     try:
         data = github_get(cfg, f"/repos/{repo}/contents/{APP}?ref={branch}", raw=True)
         if cfg.get("update_public_key"):
-            signature = github_get(cfg, f"/repos/{repo}/contents/{APP}.sig?ref={branch}", raw=True)
+            try:
+                signature = github_get(cfg, f"/repos/{repo}/contents/{APP}.sig?ref={branch}", raw=True)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    die(f"{APP}.sig not found in {repo} on branch {branch}, and update_public_key "
+                        "requires a signed release; nothing installed")
+                raise
             verify_release(cfg, data, signature)
     except urllib.error.HTTPError as e:
         if e.code == 404:

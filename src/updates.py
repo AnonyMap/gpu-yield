@@ -56,7 +56,13 @@ def fetch_latest(cfg):
     try:
         data = github_get(cfg, f"/repos/{repo}/contents/{APP}?ref={branch}", raw=True)
         if cfg.get("update_public_key"):
-            signature = github_get(cfg, f"/repos/{repo}/contents/{APP}.sig?ref={branch}", raw=True)
+            try:
+                signature = github_get(cfg, f"/repos/{repo}/contents/{APP}.sig?ref={branch}", raw=True)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    die(f"{APP}.sig not found in {repo} on branch {branch}, and update_public_key "
+                        "requires a signed release; nothing installed")
+                raise
             verify_release(cfg, data, signature)
     except urllib.error.HTTPError as e:
         if e.code == 404:

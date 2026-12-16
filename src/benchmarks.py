@@ -141,7 +141,7 @@ def cmd_calibrate(args):
     if limit < 4096:
         die("calibration needs at least 4096 tokens for the benchmark prompt")
     server = Ollama(cfg)
-    if not verified_fit(server.loaded(), name, limit):
+    if not verified_fit(server.loaded(), name, limit, strict=True):
         die("current model, context and full GPU placement must be confirmed before calibration")
     rows = []
     print("Context    Read tok/s   Write tok/s")
@@ -150,7 +150,7 @@ def cmd_calibrate(args):
             if not calibration_allowed(cfg, name):
                 die("calibration interrupted by a change of state")
             row = speed_test(server, name, ctx, label=model)
-            if not verified_fit(server.loaded(), name, ctx):
+            if not verified_fit(server.loaded(), name, ctx, strict=True):
                 die(f"could not confirm placement at {ctx}, stopping calibration")
             rows.append(row)
             print(f"{ctx:7}    {row['read_tps']:10.1f}   {row['write_tps']:11.1f}")
@@ -176,6 +176,9 @@ def cmd_calibrate(args):
     if args.apply and recommendation != limit:
         if not calibration_allowed(cfg, name) or load_config() != cfg:
             die("settings or usage changed, leaving the recommendation unapplied")
+        if any(same_model(m, model) for m in cfg["models"]):
+            die(f"{model} has a context preset in {CONFIG_FILE}, which wins the next time it's "
+                "selected: change context_length in that preset instead; nothing applied")
         cmd_config(argparse.Namespace(key="context_length", value=str(recommendation)))
 
 

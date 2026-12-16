@@ -20,7 +20,10 @@ def load_config_or_wait():
     if u and u.group(1) != MANAGED_OLLAMA_UNIT:
         user_systemctl("stop", u.group(1))     # your own Ollama must not keep the GPU either
     standin = StandIn(port)
-    standin.local_only = True
+    # The profile from the file if it says one; trusted (the default) answers the LAN, so
+    # apps there hear why the AI is off. Anything unreadable stays on this PC.
+    profile = re.search(r"""^\s*network_profile\s*=\s*["']?(\w*)""", _read_text(CONFIG_FILE), re.M)
+    standin.local_only = bool(profile) and profile.group(1) != "trusted"
     standin.message = (f"The AI server on {socket.gethostname()} is off: gpu-yield's config "
                        f"file has an error ({CONFIG_FILE}).")
     standin.retry_after = 600
